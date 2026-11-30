@@ -22,7 +22,7 @@ import unicodedata
 import webbrowser
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
-from datetime import datetime
+from datetime import date, datetime
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1947,6 +1947,7 @@ def get_emails(workspace: UserWorkspace) -> dict[str, Any]:
         _file_stamp(workspace.config_path),
         _file_stamp(_school_events_path(workspace)),  # 학교 행사가 새로 오면 메일 행사 중복도 다시 본다
         _file_stamp(_reply_state_path(workspace)),
+        _file_stamp(_meal_state_path(workspace)),  # 창고에서 '신청했어요' 하면 그 메일 행사는 캘린더에서 뺀다
     )
     if _emails_cache.get("key") == stamp and _emails_cache.get("data") is not None:
         return _emails_cache["data"]
@@ -1960,8 +1961,21 @@ def get_emails(workspace: UserWorkspace) -> dict[str, Any]:
     emails = data.get("emails", []) if isinstance(data.get("emails"), list) else []
     try:
         _mark_events(emails, read_config(workspace), read_school_events(workspace))
+        # 창고에서 '신청했어요' 한 행사는 내 일정(🍱)으로 들어가 있다. 같은 날 메일 세미나 칸이 또 찍히지 않게 뺀다
+        registered = _meal_registered_mail_ids(workspace)
+        for mail in emails:
+            if isinstance(mail, dict) and str(mail.get("id")) in registered:
+                mail["calendar"] = False
     except Exception as exc:
         print(f"[메일] 행사 날짜를 고르지 못했습니다: {exc}")
+    # 창고 '밥 주는 행사': 본문이 있어야 뽑을 수 있어 본문을 떼기 전에 여기서 기록으로 뽑아 둔다 (메일 목록과 같은 도장으로 캐시)
+    try:
+        import meal_events
+
+        meal_records = meal_events.records_of(emails)
+    except Exception as exc:
+        meal_records = []
+        print(f"[메일] 밥 주는 행사를 고르지 못했습니다: {exc}")
     listed = [
         {k: v for k, v in mail.items() if k not in _EMAIL_BODY_FIELDS}
         for mail in emails
@@ -2014,8 +2028,216 @@ def get_emails(workspace: UserWorkspace) -> dict[str, Any]:
         "contacts": data.get("contacts", []) if isinstance(data.get("contacts"), list) else [],
         "emails": listed,
     }
-    _emails_cache.update(key=stamp, data=result)
+    _emails_cache.update(key=stamp, data=result, meal_records=meal_records)
     return result
+
+
+# ===== 밥 주는 행사 (창고) =====
+# 신청했다고 표시한 행사: {"registered": {행사 id: {mailIds, at, myEventId, google: {calendar, eventId}}}}.
+# 같은 행사의 재공지가 새로 오면 묶음의 대표 메일이 바뀌므로, 메일 id 가 하나라도 겹치면 같은 행사로 본다.
+_meal_state_lock = threading.Lock()
+
+
+def _meal_state_path(workspace: UserWorkspace) -> Path:
+    return workspace.root / "meal_events.json"
+
+
+def read_meal_state(workspace: UserWorkspace) -> dict[str, Any]:
+    data = read_json(_meal_state_path(workspace), {})
+    reg = data.get("registered") if isinstance(data, dict) else None
+    return {"registered": {k: v for k, v in (reg or {}).items() if isinstance(v, dict)}}
+
+
+def _meal_registered_key(item: dict[str, Any], registered: dict[str, Any]) -> str:
+    if item.get("id") in registered:
+        return str(item["id"])
+    ids = set(item.get("mailIds") or [])
+    for key, entry in registered.items():
+        if ids & set(entry.get("mailIds") or []):
+            return key
+    return ""
+
+
+def _meal_registered_mail_ids(workspace: UserWorkspace) -> set[str]:
+    """신청한 행사의 메일들. 메일 일정 자동 동기화는 이것을 건너뛴다(신청한 일정이 따로 들어가 있으므로)."""
+    ids: set[str] = set()
+    for entry in read_meal_state(workspace)["registered"].values():
+        ids |= {str(i) for i in entry.get("mailIds") or []}
+    return ids
+
+
+def _google_calendar_ready(workspace: UserWorkspace) -> bool:
+    if demo_mode.active() or not workspace.token_path.exists():
+        return False
+    try:
+        import calendar_sync
+
+        return bool(calendar_sync.has_calendar_scope(str(workspace.token_path)))
+    except Exception:
+        return False
+
+
+def _meal_found_path(workspace: UserWorkspace) -> Path:
+    """찾은 밥 행사 기록 (화면 서버가 쓴다). 메일이 60통 한도에 밀려나도 행사는 남게."""
+    return workspace.root / "meal_found.json"
+
+
+def _meal_scan_path(workspace: UserWorkspace) -> Path:
+    """메일 작업이 하루 한 번 서버의 30일치를 다시 훑어 찾은 기록 (email_reader.scan_meal_mails 가 쓴다)."""
+    return workspace.root / "meal_scan.json"
+
+
+_meal_items_cache: dict[str, Any] = {}
+_meal_found_lock = threading.Lock()
+
+
+def _meal_items(workspace: UserWorkspace) -> list[dict[str, Any]]:
+    """지금 메일 + 저장해 둔 기록 + 다시 훑은 기록을 합쳐 행사마다 하나로. 지금 메일에서 찾은 것은 저장해 둔다."""
+    import meal_events
+
+    get_emails(workspace)  # 메일이 바뀌었으면 다시 뽑는다
+    current = list(_emails_cache.get("meal_records") or [])
+    found_path, scan_path = _meal_found_path(workspace), _meal_scan_path(workspace)
+    stamp = (
+        id(_emails_cache.get("data")),
+        _file_stamp(found_path),
+        _file_stamp(scan_path),
+        _file_stamp(_school_events_path(workspace)),
+        date.today().isoformat(),
+    )
+    if _meal_items_cache.get("key") == stamp:
+        return _meal_items_cache["items"]
+    today = date.today()
+    stored_raw = read_json(found_path, {})
+    stored = stored_raw.get("records") if isinstance(stored_raw, dict) else None
+    stored = [r for r in stored or [] if isinstance(r, dict) and meal_events.record_alive(r, today)]
+    scan_raw = read_json(scan_path, {})
+    scanned = scan_raw.get("records") if isinstance(scan_raw, dict) else None
+    scanned = [r for r in scanned or [] if isinstance(r, dict) and meal_events.record_alive(r, today)]
+    alive_now = [r for r in current if meal_events.record_alive(r, today)]
+    keep = meal_events.merge_records(alive_now, stored)
+    if keep != (stored_raw.get("records") if isinstance(stored_raw, dict) else None):
+        # _meal_state_lock 과 따로: set_meal_registered 가 그 잠금 안에서 get_meal_events 를 부른다
+        with _meal_found_lock:
+            try:
+                workspace.root.mkdir(parents=True, exist_ok=True)
+                body = {"updatedAt": datetime.now().isoformat(timespec="seconds"), "records": keep}
+                atomic_write_text(found_path, json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
+            except OSError as exc:
+                print(f"[메일] 밥 행사 기록을 저장하지 못했습니다: {exc}")
+    records = meal_events.merge_records(alive_now, stored, scanned)
+    try:
+        items = meal_events.collect(records, _same_event, _event_tokens, read_school_events(workspace), today=today)
+    except Exception as exc:
+        print(f"[메일] 밥 주는 행사를 고르지 못했습니다: {exc}")
+        items = []
+    kept_ids = {str(m.get("id")) for m in (_emails_cache.get("data") or {}).get("emails", []) if isinstance(m, dict)}
+    for item in items:
+        # 메일이 앱에 남아 있을 때만 '메일 보기' 를 보인다 (밀려난 메일·다시 훑어 찾은 메일은 열 수 없다)
+        item["mailKept"] = item.get("mailId") in kept_ids
+    stamp = stamp[:1] + (_file_stamp(found_path),) + stamp[2:]  # 방금 쓴 기록 파일의 새 도장
+    _meal_items_cache.update(key=stamp, items=items)
+    return items
+
+
+def get_meal_events(workspace: UserWorkspace) -> dict[str, Any]:
+    import meal_events
+
+    items = [dict(it) for it in _meal_items(workspace)]
+    registered = read_meal_state(workspace)["registered"]
+    now = datetime.now()
+    for item in items:
+        key = _meal_registered_key(item, registered)
+        item["registered"] = bool(key)
+        if key:
+            item["id"] = key
+            item["google"] = bool((registered[key].get("google") or {}).get("eventId"))
+        item["signupClosed"] = meal_events.deadline_passed(item, now)
+    return {"ok": True, "items": items, "googleReady": _google_calendar_ready(workspace)}
+
+
+def set_meal_registered(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
+    """'신청했어요' 를 누르면 내 일정(앱 캘린더)과, 구글이 연결돼 있으면 구글 캘린더에도 넣는다. 끄면 둘 다 뺀다."""
+    item_id = str(payload.get("id", "")).strip()
+    turn_on = payload.get("on") is not False
+    items = get_meal_events(workspace)["items"]
+    item = next((it for it in items if it.get("id") == item_id), None)
+    with _meal_state_lock:
+        state = read_meal_state(workspace)
+        registered = state["registered"]
+        entry = registered.get(item_id)
+        if turn_on and item is None:
+            raise ValueError("그 행사를 찾지 못했어요. 메일을 새로 받아 다시 눌러 주세요.")
+        if turn_on and entry:
+            return {"ok": True, "already": True, **get_meal_events(workspace)}
+
+        config = read_config(workspace)
+        cal_name = config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정")
+        google: dict[str, Any] = {}
+        google_message = ""
+        if turn_on:
+            note = [f"식사: {item.get('menu') or '식사 제공'}" + (f" ({item['condition']})" if item.get("condition") else "")]
+            if (item.get("signup") or {}).get("url"):
+                note.append(f"신청: {item['signup']['url']}")
+            elif (item.get("signup") or {}).get("board"):
+                note.append(f"공지 글: {item['signup']['board']}")
+            note.append(f"{'주간 소식' if item.get('source') == 'digest' else '메일'}: {item.get('subject', '')}")
+            saved = save_my_event(
+                workspace,
+                {
+                    "title": "🍱 " + str(item.get("title") or "식사 제공 행사"),
+                    "date": item.get("date", ""),
+                    "time": item.get("time", ""),
+                    "endTime": item.get("endTime", ""),
+                    "endDate": item.get("endDate", "") if item.get("endDate", "") > item.get("date", "") else "",
+                    "location": item.get("place", ""),
+                    "note": "\n".join(note),
+                    "mealKey": item_id,
+                },
+            )
+            if _google_calendar_ready(workspace):
+                try:
+                    import calendar_sync
+
+                    group = set(item.get("mailIds") or [])
+                    mails = [m for m in get_emails(workspace).get("emails", []) if str(m.get("id")) in group]
+                    res = calendar_sync.upsert_meal_event(item, mails, cal_name, str(workspace.token_path))
+                    if res.get("ok"):
+                        google = {"calendar": res.get("calendar", cal_name), "eventId": res.get("eventId", "")}
+                    else:
+                        google_message = str(res.get("message") or "")
+                except Exception as exc:
+                    # 구글이 안 돼도 앱 캘린더에는 들어갔으니 신청 표시는 남긴다. 화면이 이 글을 알려 준다
+                    google_message = str(exc)[:200]
+            registered[item_id] = {
+                "mailIds": list(item.get("mailIds") or []),
+                "title": item.get("title", ""),
+                "date": item.get("date", ""),
+                "at": now_iso(),
+                "myEventId": saved["event"]["id"],
+                "google": google,
+            }
+        else:
+            if entry is None and item is not None:
+                key = _meal_registered_key(item, registered)
+                entry = registered.get(key) if key else None
+                item_id = key or item_id
+            if entry is None:
+                return {"ok": True, **get_meal_events(workspace)}
+            if entry.get("myEventId"):
+                delete_my_event(workspace, str(entry["myEventId"]))
+            if (entry.get("google") or {}).get("eventId") and _google_calendar_ready(workspace):
+                try:
+                    import calendar_sync
+
+                    calendar_sync.delete_meal_event(item_id, entry["google"].get("calendar") or cal_name, str(workspace.token_path))
+                except Exception as exc:
+                    google_message = str(exc)
+            registered.pop(item_id, None)
+        workspace.root.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(_meal_state_path(workspace), json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    result = get_meal_events(workspace)
+    return {"ok": True, "on": turn_on, "google": bool(google), "googleMessage": google_message, **result}
 
 
 def find_mail(workspace: UserWorkspace, mail_id: str) -> dict[str, Any] | None:
@@ -5426,6 +5648,11 @@ def save_my_event(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str
         "note": str(payload.get("note", "")).strip()[:500],
         "updatedAt": now_iso(),
     }
+    # 창고 '밥 주는 행사' 에서 넣은 일정이면 그 행사 id. 캘린더에서 고쳐도 잃지 않게 예전 값을 이어받는다
+    old = next((e for e in events if event_id and e.get("id") == event_id), {})
+    meal_key = str(payload.get("mealKey") or old.get("mealKey") or "").strip()
+    if meal_key:
+        entry["mealKey"] = meal_key[:40]
     if event_id:
         events = [entry if e.get("id") == event_id else e for e in events]
     else:
@@ -5898,8 +6125,10 @@ def auto_sync_calendar(workspace: UserWorkspace) -> None:
                 "[캘린더] 캘린더 권한이 없습니다. 설정에서 구글 계정을 다시 연결해 주세요.",
             )
             return
-        # 관심 분야 세미나와 학교 행사만 보낸다 (날짜가 잡힌 메일 전부를 넣으면 캘린더가 넘친다)
-        emails = [m for m in get_emails(workspace).get("emails", []) if m.get("calendar")]
+        # 관심 분야 세미나와 학교 행사만 보낸다 (날짜가 잡힌 메일 전부를 넣으면 캘린더가 넘친다).
+        # 창고에서 '신청했어요' 한 행사는 따로 들어가 있으니 뺀다 (같은 행사가 두 번 찍히지 않게)
+        skip = _meal_registered_mail_ids(workspace)
+        emails = [m for m in get_emails(workspace).get("emails", []) if m.get("calendar") and str(m.get("id")) not in skip]
         result = calendar_sync.sync_email_events(
             emails,
             calendar_name=config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정"),
@@ -6577,6 +6806,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     return
                 rows = params.get("rows", ["30"])[0]
                 self.send_json(dgist_api.fetch_notices(rows=int(rows or 30)))
+            except Exception as exc:
+                self.send_json({"ok": False, "items": [], "message": str(exc)})
+            return
+        if route == "/api/meal-events":
+            # 창고 '밥 주는 행사': 받아 둔 메일에서만 고른다(바깥 요청 없음)
+            try:
+                self.send_json(get_meal_events(workspace))
             except Exception as exc:
                 self.send_json({"ok": False, "items": [], "message": str(exc)})
             return
@@ -7791,6 +8027,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
+        if route == "/api/meal-events/register":
+            # 체험 중에도 된다: 내 일정은 체험 폴더에 쓰고, 구글은 _google_calendar_ready 가 체험 중엔 False
+            try:
+                self.send_json(set_meal_registered(workspace, self.read_body_json()))
+            except Exception as exc:
+                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         if route == "/api/my-events/save":
             try:
                 self.send_json(save_my_event(workspace, self.read_body_json()))
@@ -7999,7 +8242,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     raise RuntimeError(
                         "구글 캘린더 권한이 없습니다. 설정에서 구글 계정을 다시 연결해 주세요."
                     )
-                emails = [m for m in get_emails(workspace).get("emails", []) if m.get("calendar")]
+                skip = _meal_registered_mail_ids(workspace)  # 창고에서 신청한 행사는 따로 들어가 있다
+                emails = [m for m in get_emails(workspace).get("emails", []) if m.get("calendar") and str(m.get("id")) not in skip]
                 result = calendar_sync.sync_email_events(
                     emails,
                     calendar_name=config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정"),

@@ -2697,6 +2697,123 @@ def reload_settings() -> tuple[int, int]:
     return clamp("MAIL_KEEP_DAYS", 21, 7, 730), clamp("MAIL_KEEP_MAX", 60, 30, 2000)
 
 
+# ===== 밥 주는 행사: 30일치 다시 훑기 =====
+# 앱에는 폴더마다 60통(MAIL_KEEP_MAX)만 남는다. 2026-11 받은편지함은 245통이라 1주일이면 밀려나고, 밥 행사 메일
+# 30통 중 앱에 남은 것은 10통이었다. 서버 검색(SEARCH TEXT·BODY)은 이 서버에서 늘 빈 답이라(실측) 제목만 받아
+# 행사·식사 낱말이 있는 것만 본문을 받는다(11월 실측: 245통 중 97통, 밥 행사 31통 모두 잡힘). 읽기만 한다:
+# BODY.PEEK 이라 읽음 표시도 안 바뀐다. 하루 한 번, 이미 본 UID 는 건너뛴다.
+MEAL_SCAN_LOG = str(AUTOSAVER_DATA_ROOT / "meal_scan.json")
+MEAL_SCAN_HOURS = 20
+MEAL_SCAN_DAYS = 30
+MEAL_SCAN_BODIES = 120  # 한 번에 본문을 받는 최대 통수 (첫 훑기는 70통 남짓, 그 뒤로는 하루 열 통 안팎)
+_MEAL_SCAN_SUBJECT = re.compile(
+    "|".join(re.escape(w) for w in _EVENT_WORDS)
+    + r"|제공|개최|모집|참가|참여|탐방|초청|소식|conference|happy\s*hour|talk|오픈|데이\b|축제|교육|프로그램",
+    re.I,
+)
+
+
+def _scan_subjects(client: "MiniIMAP", uids: list[int]) -> dict[int, str]:
+    """{UID: 제목}. 100통씩 한 번에 묻는다 (헤더만, BODY.PEEK)."""
+    out: dict[int, str] = {}
+    for i in range(0, len(uids), 100):
+        chunk = uids[i : i + 100]
+        status, lines = client.cmd(f"UID FETCH {','.join(map(str, chunk))} (UID BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        if status != "OK":
+            continue
+        pending: bytes | None = None
+        for line, literal in lines:
+            m = re.search(rb"\bUID (\d+)", line)
+            if literal is not None:
+                if m:
+                    out[int(m.group(1))] = decode_mime_words(parse_headers(literal).get("subject", ""))
+                else:
+                    pending = literal  # 'UID n' 이 리터럴 뒤 줄에 오는 서버
+            elif m and pending is not None:
+                out[int(m.group(1))] = decode_mime_words(parse_headers(pending).get("subject", ""))
+                pending = None
+    return out
+
+
+def scan_meal_mails(kept: list[dict], force: bool = False) -> dict:
+    """서버 받은편지함 30일치에서, 앱에 남지 않은 밥 주는 행사 메일을 찾아 meal_scan.json 에 기록한다."""
+    import meal_events
+
+    now = datetime.now()
+    try:
+        with open(MEAL_SCAN_LOG, encoding="utf-8") as fh:
+            state = json.load(fh)
+        if not isinstance(state, dict):
+            state = {}
+    except (OSError, ValueError):
+        state = {}
+    try:
+        last = datetime.fromisoformat(str(state.get("scannedAt") or ""))
+    except ValueError:
+        last = None
+    if not force and last and now - last < timedelta(hours=MEAL_SCAN_HOURS):
+        return {"skipped": True}
+    if not SCHOOL_EMAIL or not SCHOOL_EMAIL_PASSWORD:
+        return {"skipped": True}
+    kept_uids = {int(m["uid"]) for m in kept if m.get("folder") == "inbox" and str(m.get("uid", "")).isdigit()}
+    seen = {int(u) for u in state.get("seen") or [] if str(u).isdigit()}
+    old = [r for r in state.get("records") or [] if isinstance(r, dict) and meal_events.record_alive(r)]
+    since = (now - timedelta(days=MEAL_SCAN_DAYS)).strftime("%d-%b-%Y")
+    started = time.monotonic()
+    global _ACTIVE_CLIENT
+    parsed: list[dict] = []
+    with imap_session() as client:
+        _ACTIVE_CLIENT = client
+        try:
+            if not client.select_folder("INBOX"):
+                return {"ok": False}
+            uids = MiniIMAP.search_ids(*client.cmd(f"UID SEARCH NOT DELETED SINCE {since}"))
+            todo = [u for u in uids if u not in kept_uids and u not in seen]
+            subjects = _scan_subjects(client, todo)
+            wanted = sorted(
+                (u for u, s in subjects.items() if _MEAL_SCAN_SUBJECT.search(s) or meal_events._MEAL_WORD.search(s)),
+                reverse=True,
+            )
+            done = set(subjects) - set(wanted)  # 행사 메일이 아닌 것은 다시 볼 필요 없다
+            for uid in wanted[:MEAL_SCAN_BODIES]:
+                try:
+                    mail = _parse_one_message(client, uid, "inbox")
+                except _CONNECTION_ERRORS:
+                    raise
+                except Exception as exc:
+                    print(f"    메일 inbox:{uid} 를 읽지 못했습니다: {exc}")
+                    mail = None
+                done.add(uid)
+                if mail:
+                    parsed.append(mail)
+        finally:
+            _ACTIVE_CLIENT = None
+    for mail in parsed:
+        subject, body, sent = str(mail.get("subject", "")), str(mail.get("body", "")), str(mail.get("date", ""))
+        event = guess_event_date(subject, body, sent)
+        if event:
+            mail["eventDate"] = event
+            end = guess_event_end(subject, body, event, sent)
+            if end:
+                mail["eventEnd"] = end
+            mail["seminar"] = guess_seminar_info(subject, body)
+    found = [r for r in meal_events.records_of(parsed, source="scan") if meal_events.record_alive(r)]
+    records = meal_events.merge_records(found, old)
+    payload = {
+        "scannedAt": now.isoformat(timespec="seconds"),
+        "days": MEAL_SCAN_DAYS,
+        "seen": sorted((seen | done) & set(uids)),  # 30일이 지나 검색에서 빠진 UID 는 잊는다
+        "records": records,
+    }
+    atomic_write_json(MEAL_SCAN_LOG, payload, ensure_ascii=False, indent=1)
+    took = time.monotonic() - started
+    print(
+        f"밥 주는 행사 다시 훑기: 서버 {len(uids)}통 중 새로 본 제목 {len(subjects)}통, 본문 {len(parsed)}통 → "
+        f"밥 행사 {len(found)}개 ({took:.1f}초)"
+    )
+    return {"ok": True, "found": len(found), "records": len(records), "bodies": len(parsed), "seconds": round(took, 1)}
+
+
 def refresh_emails(days: int | None = None, max_count: int | None = None) -> dict:
     emails = fetch_school_emails(days, max_count)
     interests = EMAIL_INTERESTS or "전공 탐색, 취업, 음악, 세미나"
@@ -2723,6 +2840,11 @@ def refresh_emails(days: int | None = None, max_count: int | None = None) -> dic
     atomic_write_json(EMAILS_LOG, payload, ensure_ascii=False, indent=2)
     recommended = len([m for m in emails if m.get("score", 0) >= 6])
     print(f"저장 완료: 메일 {len(emails)}건, 추천 {recommended}건")
+    # 메일 목록을 먼저 저장해 화면이 바로 바뀌게 한 뒤, 하루 한 번만 밥 행사를 30일치로 다시 훑는다
+    try:
+        scan_meal_mails(emails)
+    except Exception as exc:
+        print(f"밥 주는 행사 다시 훑기를 건너뜁니다: {exc}")
     return payload
 
 

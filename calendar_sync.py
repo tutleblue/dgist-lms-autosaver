@@ -353,6 +353,121 @@ def sync_email_events(
     }
 
 
+# ===== 밥 주는 행사 (창고 '밥 주는 행사' 에서 '신청했어요' 를 누른 것) =====
+# 메일 자동 동기화가 같은 메일로 만든 일정(_event_key)과 겹치지 않게, 누르면 그 일정은 지우고 이것 하나만 둔다.
+# 자동 동기화는 신청한 행사 메일을 건너뛴다(web_ui._meal_registered_mail_ids).
+
+def meal_event_key(item_id: str) -> str:
+    return _TAG + "-meal-" + hashlib.sha1(str(item_id).encode("utf-8")).hexdigest()[:20]
+
+
+def _build_meal_event(item: dict) -> dict[str, Any] | None:
+    try:
+        day = _dt.date.fromisoformat(str(item.get("date", ""))[:10])
+    except ValueError:
+        return None
+    last_day = day
+    try:
+        if item.get("endDate"):
+            last_day = max(day, _dt.date.fromisoformat(str(item["endDate"])[:10]))
+    except ValueError:
+        pass
+    time = str(item.get("time") or "")
+    if time and last_day == day:
+        start = _dt.datetime.combine(day, _dt.time.fromisoformat(time))
+        end = start + _dt.timedelta(hours=1)  # 끝 시각이 안 적혀 있으면 한 시간
+        try:
+            if item.get("endTime"):
+                stop = _dt.datetime.combine(day, _dt.time.fromisoformat(str(item["endTime"])))
+                if stop > start:
+                    end = stop
+        except ValueError:
+            pass
+        when = {
+            "start": {"dateTime": start.isoformat(), "timeZone": TIMEZONE},
+            "end": {"dateTime": end.isoformat(), "timeZone": TIMEZONE},
+        }
+    else:
+        when = {"start": {"date": day.isoformat()}, "end": {"date": (last_day + _dt.timedelta(days=1)).isoformat()}}
+
+    lines = []
+    if item.get("menu"):
+        lines.append(f"식사: {item['menu']}" + (f" ({item['condition']})" if item.get("condition") else ""))
+    if item.get("place"):
+        lines.append(f"장소: {item['place']}")
+    url = (item.get("signup") or {}).get("url")
+    if url:
+        lines.append(f"신청: {url}")
+    board = (item.get("signup") or {}).get("board")
+    if board and not url:
+        lines.append(f"공지 글: {board}")
+    if item.get("subject"):
+        lines.append(f"메일 제목: {item['subject']}")
+    lines.append("(Daling 창고 '밥 주는 행사'에서 신청했다고 표시한 일정입니다.)")
+    body = {
+        "summary": ("🍱 " + str(item.get("title") or "식사 제공 행사"))[:250],
+        "description": "\n".join(lines),
+        "extendedProperties": {"private": {"autosaverKey": meal_event_key(str(item.get("id", ""))), "source": _TAG}},
+    }
+    if item.get("place"):
+        body["location"] = str(item["place"])[:200]
+    body.update(when)
+    return body
+
+
+def _find_by_key(service, calendar_id: str, key: str) -> list[dict]:
+    return (
+        service.events()
+        .list(calendarId=calendar_id, privateExtendedProperty=f"autosaverKey={key}", showDeleted=False, maxResults=5)
+        .execute()
+        .get("items", [])
+    )
+
+
+def upsert_meal_event(
+    item: dict,
+    mails: Iterable[dict] = (),
+    calendar_name: str | None = None,
+    token_path: str | None = None,
+) -> dict[str, Any]:
+    """신청한 행사를 전용 캘린더에 넣는다. 같은 행사 메일로 자동 등록된 일정(이 앱이 만든 것만)은 지운다."""
+    body = _build_meal_event(item)
+    if not body:
+        return {"ok": False, "message": "날짜를 읽지 못해 캘린더에 넣지 못했어요."}
+    service = get_calendar_service(token_path)
+    calendar_id = find_or_create_calendar(service, calendar_name, token_path)
+    removed = 0
+    for mail in mails or []:
+        if not mail.get("eventDate"):
+            continue
+        for old in _find_by_key(service, calendar_id, _event_key(mail)):
+            service.events().delete(calendarId=calendar_id, eventId=old["id"]).execute()
+            removed += 1
+    key = body["extendedProperties"]["private"]["autosaverKey"]
+    existing = _find_by_key(service, calendar_id, key)
+    if existing:
+        event = service.events().update(calendarId=calendar_id, eventId=existing[0]["id"], body=body).execute()
+    else:
+        event = service.events().insert(calendarId=calendar_id, body=body).execute()
+    return {
+        "ok": True,
+        "calendar": calendar_name or DEFAULT_CALENDAR_NAME,
+        "eventId": event.get("id", ""),
+        "link": event.get("htmlLink", ""),
+        "replaced": removed,
+    }
+
+
+def delete_meal_event(item_id: str, calendar_name: str | None = None, token_path: str | None = None) -> dict[str, Any]:
+    service = get_calendar_service(token_path)
+    calendar_id = find_or_create_calendar(service, calendar_name, token_path)
+    removed = 0
+    for old in _find_by_key(service, calendar_id, meal_event_key(item_id)):
+        service.events().delete(calendarId=calendar_id, eventId=old["id"]).execute()
+        removed += 1
+    return {"ok": True, "removed": removed}
+
+
 ACADEMIC_CALENDAR_NAME = "DGIST 학사일정"
 
 

@@ -5482,6 +5482,8 @@ const RENDER_PARTS = [
   { key: "shuttle", views: ["storage"], render: renderShuttle,
     of: (s) => sig((s.shuttle || []).length, s.shuttleGroup) },
   { key: "fglp", views: ["storage"], render: renderFglp, of: () => "1" },
+  { key: "meals", views: ["storage"], render: renderMealEvents,
+    of: (s) => sig(s.emails?.updatedAt, (s.mealEvents || []).length, new Date().toDateString()) },
   { key: "timetable", views: ["dashboard"], render: renderTimetable,
     of: (s) => sig(listSig(s.timetable), s.ttShowSat) },
   { key: "demo", render: renderDemoPill,
@@ -11019,6 +11021,223 @@ function bindShuttle() {
 }
 
 
+/* ===== 밥 주는 행사 (창고) =====
+   세미나·행사 메일 중 도시락·식사를 주는 것만 서버(meal_events.py)가 골라 준다: 메뉴·장소·시간·신청 방법.
+   '신청했어요' 를 누르면 내 일정(앱 캘린더)에, 구글이 연결돼 있으면 구글 캘린더에도 넣는다.
+   메일이 새로 오면(emails.updatedAt) 다시 받는다. */
+const MEAL_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+
+function loadMealEvents(stamp) {
+  state.mealEventsLoading = true;
+  return api("/api/meal-events")
+    .then((res) => {
+      state.mealEvents = res.items || [];
+      state.mealGoogleReady = Boolean(res.googleReady);
+      state.mealEventsStamp = stamp;
+    })
+    .catch(() => {
+      state.mealEvents = state.mealEvents || [];
+    })
+    .finally(() => {
+      state.mealEventsLoading = false;
+      renderMealEvents();
+    });
+}
+
+// 신청 주소를 그대로 보이는 글로: 'https://forms.gle/SK67B7…' → 'forms.gle/SK67B7…'
+function mealUrlText(url) {
+  const text = String(url || "").replace(/^https?:\/\//i, "").replace(/^www\./i, "").replace(/\/$/, "");
+  return text.length > 34 ? `${text.slice(0, 33)}…` : text;
+}
+
+/* 한 행사 = 두 줄. 2026-11-30 사용자: '창고가 너무 너저분하다' — 카드 하나가 다섯 줄(제목·메뉴 칩·시간 장소·원문·단추 셋)이라
+   18개면 화면 열 장을 넘었다. 원문 한 줄은 줄 위에 올리면(title) 보이고, '메일 보기' 는 제목을 누르면 된다.
+   신청 링크는 단추 대신 주소가 보이는 하이퍼링크로 바로 (사용자: '그냥 하이퍼링크를 바로 넣어줘'). */
+function mealCardHtml(it, todayKey) {
+  const day = new Date(`${it.date}T00:00:00`);
+  const past = (it.endDate || it.date) < todayKey;
+  const isToday = it.date <= todayKey && todayKey <= (it.endDate || it.date);
+  const endDay = it.endDate && it.endDate > it.date ? new Date(`${it.endDate}T00:00:00`) : null;
+  // 주간 소식 한 줄로만 안 행사(포털 게시판 글)는 시간·장소를 그 글에서 봐야 한다
+  const board = it.source === "digest";
+  const s = it.signup || {};
+  const when = it.time ? `${it.time}${it.endTime ? `~${it.endTime}` : ""}` : endDay ? `${endDay.getMonth() + 1}/${endDay.getDate()}까지` : "";
+  const meta = [`<b class="meal-food">${escapeHtml(it.menu || "식사 제공")}</b>`];
+  if (when) meta.push(`<span>${escapeHtml(when)}</span>`);
+  if (it.place) meta.push(`<span>${escapeHtml(it.place)}</span>`);
+  if (!when && !it.place) meta.push(`<span class="meal-soft">${board ? "시간·장소는 공지 글에" : "시간·장소는 메일에"}</span>`);
+  String(it.condition || "").split(" · ").filter(Boolean).forEach((c) => meta.push(`<span class="meal-soft">${escapeHtml(c)}</span>`));
+  if (s.deadline && !it.registered && !past) {
+    meta.push(it.signupClosed
+      ? `<span class="meal-closed">신청 마감 (${escapeHtml(s.deadline)})</span>`
+      : `<span class="meal-due">신청 ${escapeHtml(s.deadline)}까지</span>`);
+  }
+  if (s.walkIn) meta.push('<span class="meal-soft">현장 등록 가능</span>');
+  if (board) meta.push('<span class="meal-soft">주간 소식에서</span>');
+
+  // 신청 길: 링크는 주소 그대로, 게시판 글은 '공지 글', QR·회신은 메일로 (메일이 앱에 없으면 안내 글만)
+  let link = "";
+  if (s.url) {
+    link = `<a class="meal-link" href="${escapeHtml(s.url)}" data-meal-open="${escapeHtml(s.url)}" title="${escapeHtml(s.url)}">${iconHtml("external")}${escapeHtml(mealUrlText(s.url))}</a>`;
+  } else if (s.board) {
+    link = `<a class="meal-link" href="${escapeHtml(s.board)}" data-meal-open="${escapeHtml(s.board)}" title="${escapeHtml(s.board)}">${iconHtml("external")}공지 글</a>`;
+  } else if ((s.how === "qr" || s.how === "ask") && it.mailKept) {
+    link = `<button type="button" class="meal-link" data-meal-mail="${escapeHtml(it.mailId)}">${iconHtml("mail")}${s.how === "qr" ? "메일 속 QR로 신청" : "신청 방법은 메일에"}</button>`;
+  } else if (s.how === "qr" || s.how === "ask") {
+    link = `<span class="meal-soft">${s.how === "qr" ? "학교 메일함의 원래 메일 속 QR로 신청" : "신청 방법은 학교 메일함의 원래 메일에"}</span>`;
+  }
+  const reg = past && !it.registered
+    ? ""
+    : `<button type="button" class="meal-reg ${it.registered ? "on" : ""}" data-meal-reg="${escapeHtml(it.id)}" aria-pressed="${it.registered ? "true" : "false"}"
+        title="${it.registered ? (it.google ? "앱·구글 캘린더에 넣었어요. 누르면 뺍니다" : "앱 캘린더에 넣었어요. 누르면 뺍니다") : "신청했으면 눌러 캘린더에 넣어요"}">
+        ${iconHtml(it.registered ? "check" : "calendar")}${it.registered ? "신청함" : "신청했어요"}</button>`;
+  const titleTag = it.mailKept
+    ? `<button type="button" class="meal-title" data-meal-mail="${escapeHtml(it.mailId)}" title="${escapeHtml(it.subject || it.title)} — 눌러서 메일 보기">${escapeHtml(shortText(it.title, 70))}</button>`
+    : `<span class="meal-title" title="${escapeHtml(it.subject || it.title)}">${escapeHtml(shortText(it.title, 70))}</span>`;
+  return `
+    <article class="meal-card ${past ? "past" : ""} ${isToday ? "today" : ""} ${it.registered ? "registered" : ""}" ${it.sentence ? `title="${escapeHtml(it.sentence)}"` : ""}>
+      <div class="meal-date">
+        <span class="meal-md">${day.getMonth() + 1}/${day.getDate()}</span>
+        <span class="meal-wd">${isToday ? "오늘" : MEAL_WEEKDAYS[day.getDay()]}</span>
+      </div>
+      <div class="meal-body">
+        <div class="meal-head">${titleTag}${it.host ? `<span class="meal-host">${escapeHtml(it.host)}</span>` : ""}</div>
+        <div class="meal-meta">${meta.join('<i aria-hidden="true">·</i>')}</div>
+      </div>
+      <div class="meal-actions">${link}${reg}</div>
+    </article>`;
+}
+
+function renderMealEvents() {
+  const list = $("#mealList");
+  if (!list) return;
+  const stamp = state.emails?.updatedAt || "";
+  if ((state.mealEventsStamp !== stamp || !state.mealEvents) && !state.mealEventsLoading) {
+    loadMealEvents(stamp);
+  }
+  const items = state.mealEvents;
+  if (!items) {
+    list.innerHTML = '<p class="meal-empty">메일에서 고르는 중이에요.</p>';
+    return;
+  }
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const upcoming = items.filter((it) => (it.endDate || it.date) >= todayKey);
+  const past = items.filter((it) => (it.endDate || it.date) < todayKey).reverse();
+  const upHtml = upcoming.length
+    ? `<div class="meal-rows">${upcoming.map((it) => mealCardHtml(it, todayKey)).join("")}</div>`
+    : '<p class="meal-empty">다가오는 식사 제공 행사가 아직 없어요. 메일이 오면 여기 모아 둘게요.</p>';
+  const pastHtml = past.length
+    ? `<details class="meal-past" ${state.mealPastOpen ? "open" : ""}>
+        <summary>지난 행사 ${past.length}개</summary>
+        <div class="meal-list-inner">${past.map((it) => mealCardHtml(it, todayKey)).join("")}</div>
+      </details>`
+    : "";
+  list.innerHTML = upHtml + pastHtml;
+  const count = $("#mealTabCount");
+  if (count) {
+    count.textContent = String(upcoming.length);
+    count.hidden = !upcoming.length;
+  }
+}
+
+async function toggleMealRegistered(btn) {
+  const id = btn.dataset.mealReg;
+  const item = (state.mealEvents || []).find((it) => it.id === id);
+  if (!item || btn.disabled) return;
+  const turnOn = !item.registered;
+  btn.disabled = true;
+  try {
+    const res = await api("/api/meal-events/register", { method: "POST", body: JSON.stringify({ id, on: turnOn }) });
+    state.mealEvents = res.items || state.mealEvents;
+    state.mealGoogleReady = Boolean(res.googleReady);
+    if (turnOn) {
+      const where = res.google ? "앱 캘린더와 구글 캘린더에 넣었어요." : "앱 캘린더에 넣었어요.";
+      showToast(res.googleMessage ? `${where} 구글 캘린더는 넣지 못했어요: ${humanError(res.googleMessage)}` : where);
+    } else {
+      showToast("신청 표시를 풀고 캘린더에서 뺐어요.");
+    }
+    // 캘린더·대시보드 '다가오는 일정' 이 바로 보이게 내 일정과 메일 행사 표시(신청한 것은 메일 칸에서 빠짐)를 다시 받는다
+    const [mine, mails] = await Promise.all([api("/api/my-events").catch(() => null), api("/api/emails").catch(() => null)]);
+    if (mine) state.myEvents = mine.events || [];
+    if (mails && Array.isArray(mails.emails)) {
+      state.emails = mails;
+      state.mealEventsStamp = mails.updatedAt || "";
+    }
+  } catch (error) {
+    showToast(humanError(error.message));
+  } finally {
+    btn.disabled = false;
+    renderMealEvents();
+  }
+}
+
+/* 창고 탭: 한 번에 한 칸만. 마지막에 본 탭을 기억한다 */
+const STORAGE_TABS = { meal: "#mealPanel", shuttle: "#shuttlePanel", fglp: "#fglpPanel" };
+function setStorageTab(tab) {
+  if (!STORAGE_TABS[tab]) tab = "meal";
+  state.storageTab = tab;
+  try {
+    localStorage.setItem("autosaver-storage-tab", tab);
+  } catch (error) {
+    /* 저장 못 해도 그만 */
+  }
+  document.querySelectorAll(".storage-tab").forEach((b) => {
+    const on = b.dataset.stab === tab;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  Object.entries(STORAGE_TABS).forEach(([key, sel]) => {
+    const el = $(sel);
+    if (el) el.hidden = key !== tab;
+  });
+  // 지도는 숨어 있는 동안 크기가 0 이라 보일 때 다시 맞춘다
+  if (tab === "fglp") requestAnimationFrame(() => placeWorldImg());
+}
+
+function bindStorageTabs() {
+  $("#storageTabs")?.addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-stab]");
+    if (btn) setStorageTab(btn.dataset.stab);
+  });
+  let saved = "meal";
+  try {
+    saved = localStorage.getItem("autosaver-storage-tab") || "meal";
+  } catch (error) {
+    /* 기본값 */
+  }
+  setStorageTab(saved);
+}
+
+function bindMealEvents() {
+  const list = $("#mealList");
+  if (!list) return;
+  list.addEventListener("toggle", (event) => {
+    if (event.target.classList?.contains("meal-past")) state.mealPastOpen = event.target.open;
+  }, true);
+  list.addEventListener("click", (event) => {
+    const reg = event.target.closest("[data-meal-reg]");
+    if (reg) return void toggleMealRegistered(reg);
+    const open = event.target.closest("[data-meal-open]");
+    if (open) {
+      // 진짜 링크(<a href>)라 위에 올리면 주소가 보이고 복사도 되지만, 앱 창 안에서 열리지 않게 기본 브라우저로 넘긴다
+      event.preventDefault();
+      api("/api/mail/open-link", { method: "POST", body: JSON.stringify({ url: open.dataset.mealOpen }) })
+        .then((r) => showToast(r.opened ? "기본 브라우저에서 열었어요." : `이 주소를 열어 주세요: ${r.url}`))
+        .catch((error) => showToast(humanError(error.message)));
+      return;
+    }
+    const mailBtn = event.target.closest("[data-meal-mail]");
+    if (mailBtn) {
+      const mail = (state.emails?.emails || []).find((m) => String(m.id) === mailBtn.dataset.mealMail);
+      if (!mail) return showToast("메일을 찾지 못했어요. 메일함을 새로 고쳐 주세요.");
+      switchView("emails");
+      window.setTimeout(() => openEmailDetail(mail), 200);
+    }
+  });
+}
+
+
 function renderDday() {
   // 학사일정이 늦게 오면 시험 기간 응원도 그때 붙는다
   setHeroGreeting();
@@ -11658,6 +11877,8 @@ initRail();
 setHeroGreeting();
 bindNowBar();
 bindShuttle();
+bindMealEvents();
+bindStorageTabs();
 bindFold();
 bindRichToolbar();
 bindAddressPicker();
@@ -13272,6 +13493,7 @@ const TOUR_STEPS = [
     title: "창고",
     text: "가끔 꼭 필요한 것들을 넣어 뒀어.",
     tips: [
+      "밥 주는 행사: 도시락·식사 주는 세미나의 메뉴·장소·시간·신청 링크",
       "셔틀버스 시간표 (출퇴근·원내외 순환·주말)",
       "FGLP 파견 대학 세계지도와 학교별 정보",
     ],

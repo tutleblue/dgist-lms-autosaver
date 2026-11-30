@@ -547,8 +547,10 @@ def build(folder: Path, real_root: Path, lang: str = "ko", academic_seed: dict[s
     mail(91003, "inbox", office, you, 20,
          _t(lang, f"[세미나] {_md(seminar, 'ko')} 16:00 양자 컴퓨팅 입문 특강", f"[Seminar] Intro to quantum computing, {_md(seminar, 'en')} 4 PM"),
          _t(lang,
-            f"양자 컴퓨팅 입문 특강을 엽니다.\n\n일시: {_md(seminar, 'ko')} 16:00\n장소: B동 대강당\n연사: 체험 연구소 연구원\n\n관심 있는 학생은 누구나 오세요.",
-            f"Join our intro talk on quantum computing.\n\nDate: {_md(seminar, 'en')} 4:00 PM\nPlace: B-building main hall\nSpeaker: researcher, Demo Institute\n\nEveryone is welcome."),
+            f"양자 컴퓨팅 입문 특강을 엽니다.\n\n일시: {_md(seminar, 'ko')} 16:00~17:30\n장소: B동 대강당\n연사: 체험 연구소 연구원\n"
+            "※ 사전 신청자에 한해 저녁 도시락(불고기 도시락) 제공, 선착순 40명\n사전 신청: https://example.com/apply\n\n관심 있는 학생은 누구나 오세요.",
+            f"Join our intro talk on quantum computing.\n\nDate: {_md(seminar, 'en')} 4:00 PM\nPlace: B-building main hall\nSpeaker: researcher, Demo Institute\n"
+            "Dinner (bulgogi lunch box) will be provided to pre-registered participants, first 40 registrants.\nRegister: https://example.com/apply\n\nEveryone is welcome."),
          "세미나·행사", unread=True, score=6, event=seminar)
     mail(91004, "inbox", student_team, you, 26, _t(lang, "시험 기간 도서관 24시간 개방 안내", "Library open 24/7 during exams"),
          _t(lang, "중간고사 기간 동안 도서관 열람실을 24시간 엽니다.\n학생증을 꼭 가져오세요.",

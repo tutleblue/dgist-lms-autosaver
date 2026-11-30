@@ -6167,6 +6167,151 @@ body.dash-dragging-now * { cursor: grabbing !important; }
    점과 선. 정류장 이름은 점 위, 시각은 점 아래. */
 .shuttle-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .shuttle-actions select { font-size: 12px; padding: 5px 8px; }
+/* ===== 창고: 밥 주는 행사 =====
+   카드 한 장씩이던 것을 한 목록 안의 두 줄짜리 행으로 (2026-11-30 '너저분하다'). 줄 사이는 얇은 선만. */
+.meal-list { display: flex; flex-direction: column; gap: 10px; }
+.meal-rows, .meal-list-inner {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+.meal-empty { margin: 0; padding: 14px 4px; font-size: 12.5px; color: var(--text-faint); }
+.meal-card {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  box-shadow: inset 3px 0 0 transparent;
+}
+.meal-card:first-child { border-top: 0; }
+.meal-card.today { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.meal-card.registered { box-shadow: inset 3px 0 0 var(--green); }
+.meal-card.past { opacity: 0.55; }
+.meal-date { display: flex; flex-direction: column; align-items: center; line-height: 1.15; }
+.meal-md { font-size: 14px; font-weight: 700; letter-spacing: -0.02em; }
+.meal-wd { font-size: 11px; color: var(--text-faint); }
+.meal-card.today .meal-wd { color: var(--accent-strong); font-weight: 700; }
+.meal-body { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.meal-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.meal-title {
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text);
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+button.meal-title { cursor: pointer; }
+button.meal-title:hover { text-decoration: underline; }
+.meal-host { flex: none; font-size: 11px; color: var(--text-faint); white-space: nowrap; }
+.meal-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 6px; font-size: 12px; color: var(--text-soft); }
+.meal-meta > i { font-style: normal; color: var(--text-faint); }
+.meal-food { font-weight: 700; color: var(--accent-strong); }
+.meal-soft { color: var(--text-faint); }
+.meal-due { color: var(--amber); font-weight: 600; }
+.meal-closed { color: var(--red); }
+.meal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.meal-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent-strong);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.meal-link:hover { text-decoration: underline; }
+.meal-actions .meal-soft { font-size: 11.5px; max-width: 180px; text-align: right; }
+.meal-link .icon, .meal-reg .icon { width: 13px; height: 13px; }
+.meal-reg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 4px 9px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.meal-reg:hover { color: var(--text); background: var(--surface-soft); }
+.meal-reg.on { background: var(--green-soft); border-color: var(--green); color: var(--green); font-weight: 700; }
+.meal-reg:disabled { opacity: 0.6; cursor: progress; }
+.meal-past summary { cursor: pointer; font-size: 12.5px; color: var(--text-faint); padding: 2px 2px 6px; }
+@media (max-width: 760px) {
+  .meal-card { grid-template-columns: 36px minmax(0, 1fr); gap: 4px 10px; padding: 10px 11px; }
+  .meal-actions { grid-column: 2; justify-content: flex-start; flex-wrap: wrap; gap: 6px 10px; }
+  .meal-head { flex-wrap: wrap; gap: 2px 8px; }
+  .meal-title { white-space: normal; }
+  .meal-link { white-space: normal; overflow-wrap: anywhere; }
+}
+
+/* 창고 탭: 밥 주는 행사 | 셔틀버스 | FGLP 지도 — 한 번에 하나만. 강의 화면의 '과목 | 공지사항' 과 같은 모양이지만
+   클래스는 따로 둔다 (그쪽 코드가 document 의 첫 .course-tabs 를 잡는다). */
+.storage-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 4px;
+  margin: 0 0 14px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  max-width: 100%;
+  width: fit-content;
+  align-self: flex-start;
+  overflow-x: auto;
+}
+.storage-tab {
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-soft);
+  padding: 6px 16px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.storage-tab.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08); }
+.storage-tab b {
+  font-size: 10.5px;
+  color: #fff;
+  background: var(--accent);
+  border-radius: 999px;
+  padding: 1px 6px;
+  margin-left: 4px;
+}
+/* 탭 이름이 곧 제목이라 칸 제목은 화면에서 감춘다 (읽기 프로그램에는 남김) */
+#view-storage > .panel > .panel-header h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 .shuttle-list { display: flex; flex-direction: column; gap: 10px; }
 .shuttle-empty { margin: 0; padding: 14px 4px; font-size: 12.5px; color: var(--text-faint); }
 

@@ -756,8 +756,25 @@
                   <h1>창고</h1>
                 </div>
               </div>
+              <!-- 한 번에 하나만 (2026-11-30 '창고가 너저분하다': 세 칸을 이어 붙이니 2,600px 넘게 길었다) -->
+              <div class="storage-tabs" id="storageTabs" role="tablist" aria-label="창고 보기">
+                <button type="button" class="storage-tab on" data-stab="meal" role="tab" aria-selected="true">밥 주는 행사 <b id="mealTabCount" hidden></b></button>
+                <button type="button" class="storage-tab" data-stab="shuttle" role="tab" aria-selected="false">셔틀버스</button>
+                <button type="button" class="storage-tab" data-stab="fglp" role="tab" aria-selected="false">FGLP 지도</button>
+              </div>
 
-              <section class="panel" aria-labelledby="fglpTitle">
+              <!-- 밥 주는 행사: 세미나·행사 메일 중 도시락·식사를 주는 것만 (meal_events.py). 날짜가 급하니 맨 위 -->
+              <section class="panel" aria-labelledby="mealTitle" id="mealPanel">
+                <div class="panel-header">
+                  <div>
+                    <h2 id="mealTitle">밥 주는 행사</h2>
+                    <p id="mealHint">메일과 주간 소식에서 도시락·식사 주는 행사만 모았어요. 제목을 누르면 메일, '신청했어요'는 캘린더에 넣기</p>
+                  </div>
+                </div>
+                <div class="meal-list" id="mealList"></div>
+              </section>
+
+              <section class="panel" aria-labelledby="fglpTitle" id="fglpPanel" hidden>
                 <div class="panel-header">
                   <div>
                     <h2 id="fglpTitle">FGLP 파견 지도</h2>
@@ -790,7 +807,7 @@
                 </details>
               </section>
 
-              <section class="panel" aria-labelledby="shuttleTitle" id="shuttlePanel">
+              <section class="panel" aria-labelledby="shuttleTitle" id="shuttlePanel" hidden>
                 <div class="panel-header">
                   <div>
                     <h2 id="shuttleTitle">셔틀버스</h2>
