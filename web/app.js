@@ -1529,15 +1529,20 @@ function sizeMailFrame(frame) {
 /* 본문 받아오기.
    목록 응답에는 본문이 빠져 있다(그것까지 실으면 980KB 를 12초마다 주고받는다).
    메일을 연 순간 그 한 통만 받아 와 객체에 붙여 둔다. 두 번째부터는 바로 뜬다. */
+const MAIL_BODY_KEEP = 40;
 async function ensureMailBody(mail) {
   if (!mail || mail.bodyLoaded) return mail;
 
   // 목록은 12초마다 새로 받아 오면서 메일 객체를 통째로 갈아끼운다.
   // 객체에만 본문을 붙여 두면 그때마다 캐시가 날아가 같은 메일을 계속 다시 받는다.
   // id 로 따로 보관해 두면 목록이 바뀌어도 살아남는다.
-  if (!state.mailBodies) state.mailBodies = {};
-  const cached = state.mailBodies[mail.id];
+  // 2026-12-07 실측: 본문 HTML 이 한 통에 300KB 까지 된다(996통에 31MB). 예전에는 연 본문을 끝없이 쌓아
+  // 켜 둘수록 화면 메모리가 늘었다. 최근에 연 MAIL_BODY_KEEP 통만 들고, 오래된 것부터 버린다(다시 열면 다시 받는다).
+  if (!(state.mailBodies instanceof Map)) state.mailBodies = new Map();
+  const cached = state.mailBodies.get(mail.id);
   if (cached) {
+    state.mailBodies.delete(mail.id); // 맨 뒤(가장 최근)로 옮긴다
+    state.mailBodies.set(mail.id, cached);
     mail.body = cached.body;
     mail.bodyHtml = cached.bodyHtml;
     mail.bodyLoaded = true;
@@ -1554,7 +1559,8 @@ async function ensureMailBody(mail) {
     mail.bodyHtml = mail.bodyHtml || "";
   }
   mail.bodyLoaded = true;
-  state.mailBodies[mail.id] = { body: mail.body, bodyHtml: mail.bodyHtml };
+  state.mailBodies.set(mail.id, { body: mail.body, bodyHtml: mail.bodyHtml });
+  while (state.mailBodies.size > MAIL_BODY_KEEP) state.mailBodies.delete(state.mailBodies.keys().next().value);
   return mail;
 }
 

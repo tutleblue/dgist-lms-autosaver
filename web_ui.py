@@ -2240,13 +2240,70 @@ def set_meal_registered(workspace: UserWorkspace, payload: dict[str, Any]) -> di
     return {"ok": True, "on": turn_on, "google": bool(google), "googleMessage": google_message, **result}
 
 
+# ===== emails.json 읽기 전용 사본 =====
+# 2026-12-07 실측(설치본 1.12.68, 메일 996통): emails.json 이 34.5MB(본문 HTML 이 31MB)라 한 번 풀 때
+# 0.66초·순간 300MB(풀린 뒤 70MB)를 쓴다. 그런데 메일 한 통을 열 때(find_mail), 본문 그림 한 장마다,
+# 화면이 90초마다 부르는 /api/course-staff 까지 저마다 파일을 통째로 다시 풀었다. 그림 여러 장은
+# 동시에 와서 300MB 가 겹쳐 쌓였고, 파이썬은 쓴 메모리를 운영체제에 다 돌려주지 않아 앱 메모리가
+# 켜 둘수록 늘었다(재는 동안 121MB → 181MB). 그래서 파일이 바뀌지 않았으면 한 번 푼 것을 나눠 쓰고,
+# 동시에 여럿이 와도 한 번만 풀게 잠근다. 한동안 아무도 안 쓰면 놓아 평소에는 70MB 도 들고 있지 않는다.
+# 돌려준 값은 여럿이 함께 보므로 고치지 않는다(고쳐야 하면 복사해서). get_emails 는 메일에 칸을 덧붙이므로
+# 따로 읽는다(파일이 바뀔 때만 읽고 캐시한다).
+_mail_store_lock = threading.Lock()
+_mail_store: dict[str, Any] = {}
+_MAIL_STORE_IDLE = 120.0  # 초. 메일 하나를 열고 그림·번역·답장까지 하는 동안은 들고 있는다
+_mail_store_timer = {"on": False}  # 놓기 타이머는 하나만 돈다
+
+
+def _mail_store_sweep() -> None:
+    with _mail_store_lock:
+        used = _mail_store.get("used")
+        left = _MAIL_STORE_IDLE - (time.monotonic() - used) if used is not None else 0
+        if left <= 0:
+            _mail_store.clear()
+            _mail_store_timer["on"] = False
+            return
+    timer = threading.Timer(left + 1.0, _mail_store_sweep)
+    timer.daemon = True
+    timer.start()
+
+
+def mail_snapshot(workspace: UserWorkspace) -> dict[str, Any]:
+    """emails.json 을 푼 것 (읽기 전용, 파일이 그대로면 다시 풀지 않는다). {"emails": [...], ...}"""
+    path = workspace.emails_log
+    stamp = (str(path), _file_stamp(path))
+    with _mail_store_lock:
+        if _mail_store.get("stamp") == stamp and _mail_store.get("data") is not None:
+            _mail_store["used"] = time.monotonic()
+            return _mail_store["data"]
+        # 새로 풀기 전에 옛것부터 놓는다 (옛것·새것이 함께 메모리에 있지 않게)
+        _mail_store.clear()
+        data = read_json(path, None)
+        if not isinstance(data, dict):
+            # 없거나 쓰는 중이라 못 읽었다: 담아 두지 않아 다음에 다시 읽는다
+            return {}
+        _mail_store.update(stamp=stamp, data=data, by_id=None, used=time.monotonic())
+        start = not _mail_store_timer["on"]
+        _mail_store_timer["on"] = True
+    if start:
+        _mail_store_sweep()
+    return data
+
+
 def find_mail(workspace: UserWorkspace, mail_id: str) -> dict[str, Any] | None:
-    data = read_json(workspace.emails_log, {})
-    emails = data.get("emails", []) if isinstance(data, dict) else []
-    for mail in emails:
-        if isinstance(mail, dict) and str(mail.get("id", "")) == mail_id:
-            return mail
-    return None
+    data = mail_snapshot(workspace)
+    with _mail_store_lock:
+        by_id = _mail_store.get("by_id") if _mail_store.get("data") is data else None
+        if by_id is None:
+            by_id = {}
+            for mail in data.get("emails", []) if isinstance(data.get("emails"), list) else []:
+                if isinstance(mail, dict):
+                    by_id.setdefault(str(mail.get("id", "")), mail)
+            if _mail_store.get("data") is data:
+                _mail_store["by_id"] = by_id
+    mail = by_id.get(mail_id)
+    # 여럿이 함께 보는 사본이라 겉만 복사해 준다 (부르는 쪽이 칸을 바꿔도 사본은 그대로)
+    return dict(mail) if mail is not None else None
 
 
 _IMAGE_EXT = {
@@ -4914,7 +4971,7 @@ def course_people_index(workspace: UserWorkspace, staff_rows: list[dict[str, Any
         for p in people
         if p.get("email") and re.search(r"학생|학부생|대학원생|student", str(p.get("role", "")) + str(p.get("dept", "")), re.I)
     }
-    mail = read_json(workspace.emails_log, {}) or {}
+    mail = mail_snapshot(workspace)  # 읽기만 한다
     senders: dict[str, str] = {}
     if isinstance(mail, dict):
         for m in mail.get("emails") or []:
@@ -4940,7 +4997,34 @@ def course_people_index(workspace: UserWorkspace, staff_rows: list[dict[str, Any
     return data
 
 
+_course_staff_cache: dict[str, Any] = {}
+
+
 def get_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
+    """_build_course_staff 를 기댄 파일들이 그대로면 다시 만들지 않는다.
+
+    화면이 90초마다 이것을 부르는데, 만들 때마다 34MB emails.json 을 풀어 순간 300MB 를 썼다
+    (2026-12-07 실측). 받는 쪽이 고쳐도 캐시가 상하지 않게 복사해서 준다(작은 표라 싸다).
+    """
+    import copy
+    import timetable_import
+
+    stamp = (
+        str(workspace.root),
+        demo_mode.active(),
+        current_term_key(),
+        timetable_import.current_term_value(),
+        _file_stamp(workspace.root / "course_staff.json"),
+        _file_stamp(workspace.directory_path),
+        _file_stamp(workspace.emails_log),
+        _file_stamp(workspace.catalog_path),
+    )
+    if _course_staff_cache.get("stamp") != stamp:
+        _course_staff_cache.update(stamp=stamp, data=_build_course_staff(workspace))
+    return copy.deepcopy(_course_staff_cache["data"])
+
+
+def _build_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
     """과목별 교수·조교 + 조직도에서 찾은 이메일.
 
     LMS 는 이름·학번만 준다. 조직도에서 이름이 같은 사람을 찾고, 여럿이면
@@ -4960,7 +5044,7 @@ def get_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
     faculty_emails = {str(p.get("email", "")).lower() for p in people if str(p.get("role", "")) == "교원"}
 
     # 주고받은 메일에 나온 주소: 동명이인 중 실제로 메일을 주고받은 사람을 고르는 데 쓴다
-    mail = read_json(workspace.emails_log, {}) if hasattr(workspace, "emails_log") else {}
+    mail = mail_snapshot(workspace) if hasattr(workspace, "emails_log") else {}  # 읽기만 한다
     known: set[str] = set()
     # 이름 → 메일에서 본 학교 주소. 조직도에 없는 사람(새 사용자는 교원만 있다)의 주소를 찾는 데 쓴다
     mail_names: dict[str, set[str]] = {}
@@ -5165,7 +5249,7 @@ def mail_ai_people(workspace: UserWorkspace, text: str = "") -> list[dict[str, A
                     r.get("dept"), "내 과목")
     people = directory_people(workspace)
     by_email = {str(p.get("email", "")).lower(): p for p in people if p.get("email")}
-    mail = read_json(workspace.emails_log, {}) or {}
+    mail = mail_snapshot(workspace)  # 읽기만 한다
     recent: list[tuple[str, str, str]] = []
     if isinstance(mail, dict):
         for m in mail.get("emails") or []:
@@ -6664,7 +6748,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 import email_reader
 
                 days = int(params.get("days", ["3"])[0] or 3)
-                data = read_json(workspace.emails_log, {})
+                data = mail_snapshot(workspace)
                 mails = data.get("emails", []) if isinstance(data, dict) else []
                 self.send_json({"ok": True, "items": email_reader.pending_replies(mails, days)})
             except Exception as exc:
@@ -7230,7 +7314,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
         claude_link.wake()
         # 경로가 바뀌었으니 화면 서버가 들고 있던 목록을 버린다
-        for cache in (_files_cache, _emails_cache, _directory_cache, _people_cache):
+        for cache in (_files_cache, _emails_cache, _directory_cache, _people_cache, _course_staff_cache, _mail_store):
             cache.clear()
         self.send_json({"ok": True, **demo_mode.status()})
 
@@ -7541,7 +7625,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 replied_to = str(payload.get("inReplyTo", "")).strip()
                 if replied_to:
                     try:
-                        mails = (read_json(workspace.emails_log, {}) or {}).get("emails") or []
+                        mails = mail_snapshot(workspace).get("emails") or []
                         ids = [str(m.get("id")) for m in mails if isinstance(m, dict) and m.get("folder") == "inbox"
                                and str(m.get("messageId") or "").strip() == replied_to]
                         if ids:
@@ -7760,9 +7844,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
                 payload = self.read_body_json()
                 target = str(payload.get("id", ""))
-                data = read_json(workspace.emails_log, {})
-                mails = data.get("emails", []) if isinstance(data, dict) else []
-                found = next((m for m in mails if str(m.get("id")) == target), None)
+                found = find_mail(workspace, target)
                 if not found:
                     raise ValueError("메일을 찾지 못했습니다.")
                 text = found.get("body") or found.get("snippet") or ""
@@ -7822,10 +7904,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 elif route == "/api/mail/folder-create":
                     self.send_json(email_reader.create_mail_folder(str(payload.get("name", ""))))
                 else:  # reminder — 초안만 만들어 돌려준다 (보내기는 사용자가 확인 후)
-                    data = read_json(workspace.emails_log, {})
-                    mails = data.get("emails", []) if isinstance(data, dict) else []
                     target = str(payload.get("id", ""))
-                    found = next((m for m in mails if str(m.get("id")) == target), None)
+                    found = find_mail(workspace, target)
                     if not found:
                         raise ValueError("메일을 찾지 못했습니다.")
                     self.send_json({"ok": True, "draft": email_reader.build_reminder(found)})
