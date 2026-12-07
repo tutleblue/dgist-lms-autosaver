@@ -510,7 +510,7 @@ GitHub raw에서 `UPDATE_FILES`를 모두 받은 뒤에만 덮어씁니다.
 | `downloaded_files.json` | 받은 URL 목록 (다시 받지 않기) |
 | `courses_state.json` | 수강 과목, 추가·삭제 감지 |
 | `deadlines.json` | 과제 마감 |
-| `emails.json` | 메일 (본문·HTML·그림 메타·첨부 메타, `bodyVersion`) |
+| `emails.json` | 메일 (본문·HTML·그림 메타·첨부 메타, `bodyVersion`). 30MB 넘게 커질 수 있어(2026-12 실측 996통 34.5MB, 한 번 풀 때 순간 300MB) 화면 서버에서는 `web_ui.mail_snapshot`(읽기 전용, 파일 도장 같으면 다시 안 풂, 120초 안 쓰면 놓음)·`get_emails`(목록 캐시)로만 읽는다. 새 코드에서 `read_json(workspace.emails_log)` 를 직접 부르지 않는다 |
 | `reply_state.json` | 답장할 메일에서 뺀 것(`dismissed`)·이 앱으로 답장한 것(`replied`) {메일 id: 시각}, 60일 지나면 지움 |
 | `mail_images\` | 본문 그림 캐시 |
 | `upload_selection.json` | Drive 과목 선택, 숨긴 과목·마감·자료 |
