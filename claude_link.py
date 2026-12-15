@@ -700,6 +700,17 @@ def op_deadlines_hide(args: dict[str, Any]) -> dict[str, Any]:
     return _deadline_out(item, hidden)
 
 
+def op_student_info(args: dict[str, Any]) -> dict[str, Any]:
+    """나의 정보 (student_portal.for_claude). 모아 둔 파일만 읽는다 — Claude 호출이 포털에 새로 묻지는 않는다."""
+    import student_portal
+
+    sections = args.get("sections") or []
+    if not isinstance(sections, list) or not all(isinstance(s, str) for s in sections):
+        raise LinkError("invalid", "sections must be a list of section names.")
+    term = _clean_text(args.get("term"), 20, "term")
+    return student_portal.for_claude(_workspace().root, [s for s in sections if s] or None, term)
+
+
 OPS = {
     "ping": lambda _args: {"pong": True, "version": _version()},
     "materials.list": op_materials_list,
@@ -713,6 +724,7 @@ OPS = {
     "deadlines.update": op_deadlines_update,
     "deadlines.complete": op_deadlines_complete,
     "deadlines.hide": op_deadlines_hide,
+    "student.info": op_student_info,
 }
 
 

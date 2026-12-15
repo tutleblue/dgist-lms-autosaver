@@ -1565,6 +1565,59 @@ def get_course_state(workspace: UserWorkspace) -> dict[str, Any]:
     }
 
 
+def enrolled_courses(workspace: UserWorkspace) -> dict[str, list[dict[str, Any]]]:
+    """학기('2026_2') → 학생포털의 수강 과목. 포털을 연결한 적이 없거나 믿기 이르면 {} (portal_courses.by_term)."""
+    import portal_courses
+    import student_portal
+
+    return portal_courses.by_term(student_portal.read_info(workspace.root))
+
+
+def _enrolled_match(name: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """LMS 과목 이름과 같은 과목·분반의 포털 과목."""
+    meta = course_meta(name)
+    en = _LMS_EN_RE.match(name)
+    want = _tt_names(meta["title"]) | (_tt_names(en.group(1)) if en else set())
+    return next((row for row in rows if want & _tt_names(row["title"])
+                 and row["section"].lstrip("0") == meta["section"].lstrip("0")), None)
+
+
+def course_state_view(workspace: UserWorkspace) -> dict[str, Any]:
+    """강의 화면용 과목 목록: LMS 과목마다 enroll(now 지금 듣는 · past 지난 학기 · dropped 포털 수강 목록에 없음)을 붙인다.
+
+    포털이 없어도 학기로 now·past 는 가린다. portalOnly 는 포털에는 있는데 LMS 에 아직 안 열린 이번 학기 과목.
+    """
+    import portal_courses
+
+    state = get_course_state(workspace)
+    enrolled = enrolled_courses(workspace)
+    order = portal_courses.term_order
+    items = [c for c in state["current"] if isinstance(c, dict)]
+    terms = {course_meta(c.get("name", ""))["term"] for c in items} | set(enrolled)
+    active = current_term_key()
+    if active not in terms:
+        # 방학(1~2월)에는 새 학기 과목이 아직 없다. 가장 최근 정규학기를 지금으로 본다
+        active = max((t for t in terms if order(t)[1] in (1, 3)), key=order, default=active)
+    out, seen = [], []
+    for item in items:
+        name = str(item.get("name", ""))
+        meta = course_meta(name)
+        term = meta["term"]
+        row = _enrolled_match(name, enrolled.get(term, []))
+        if row:
+            seen.append(id(row))
+        if term in enrolled and not row:
+            enroll = "dropped"
+        elif not term:
+            enroll = ""
+        else:
+            enroll = "now" if order(term) >= order(active) else "past"
+        out.append({**item, "enroll": enroll, "section": meta["section"], "credit": row["credit"] if row else ""})
+    only = [{"title": r["title"], "section": r["section"], "credit": r["credit"]}
+            for r in enrolled.get(active, []) if id(r) not in seen]
+    return {**state, "current": out, "portalOnly": only, "fromPortal": active in enrolled}
+
+
 def acknowledge_courses(workspace: UserWorkspace) -> dict[str, Any]:
     path = workspace.root / "courses_state.json"
     data = read_json(path, {})
@@ -1584,6 +1637,33 @@ def acknowledge_courses(workspace: UserWorkspace) -> dict[str, Any]:
     return new_state
 
 
+_mail_refresh_timer: threading.Timer | None = None
+_mail_refresh_lock = threading.Lock()
+MAIL_REFRESH_AFTER_DELETE = 4.0  # 초
+
+
+def _refresh_mail_soon(workspace: UserWorkspace) -> None:
+    """지우기가 잠잠해진 뒤 메일을 한 번만 다시 받는다 (휴지통 안 진짜 번호를 받으려고).
+
+    예전에는 지울 때마다 곧바로 가져오기를 띄웠다. 가져오기는 이 서버 안에서 돌며 메일 연결 잠금을
+    1.3~1.9초 쥐므로(2026-12-05 실측), 이어서 지우는 다음 통이 매번 그만큼 줄을 섰다.
+    """
+    global _mail_refresh_timer
+
+    def fire() -> None:
+        try:
+            start_task(workspace, "emails", auto=True)
+        except Exception:
+            pass
+
+    with _mail_refresh_lock:
+        if _mail_refresh_timer is not None:
+            _mail_refresh_timer.cancel()
+        _mail_refresh_timer = threading.Timer(MAIL_REFRESH_AFTER_DELETE, fire)
+        _mail_refresh_timer.daemon = True
+        _mail_refresh_timer.start()
+
+
 def patch_email_local(workspace: UserWorkspace, uid: int | None, folder: str,
                       unread: bool | None = None, remove: bool = False,
                       all_in_folder: bool = False, to_trash: bool = False) -> None:
@@ -1592,7 +1672,20 @@ def patch_email_local(workspace: UserWorkspace, uid: int | None, folder: str,
     if not isinstance(data, dict) or not isinstance(data.get("emails"), list):
         return
     emails = data["emails"]
-    if to_trash and uid is not None:
+    if to_trash and isinstance(uid, (list, tuple, set)):
+        # 여러 통을 한 번에 휴지통으로 (파일을 한 번만 읽고 쓴다)
+        wanted = set(uid)
+        for m in emails:
+            if m.get("uid") in wanted and m.get("folder") == folder:
+                one = m.get("uid")
+                m["folder"] = "trash"
+                m["id"] = f"trash:pending-{folder}-{one}"
+                m["uid"] = None
+                m["pendingTrash"] = True
+    elif remove and isinstance(uid, (list, tuple, set)):
+        wanted = set(uid)
+        data["emails"] = [m for m in emails if not (m.get("uid") in wanted and m.get("folder") == folder)]
+    elif to_trash and uid is not None:
         for m in emails:
             if m.get("uid") == uid and m.get("folder") == folder:
                 m["folder"] = "trash"
@@ -2240,13 +2333,70 @@ def set_meal_registered(workspace: UserWorkspace, payload: dict[str, Any]) -> di
     return {"ok": True, "on": turn_on, "google": bool(google), "googleMessage": google_message, **result}
 
 
+# ===== emails.json 읽기 전용 사본 =====
+# 2026-12-07 실측(설치본 1.12.68, 메일 996통): emails.json 이 34.5MB(본문 HTML 이 31MB)라 한 번 풀 때
+# 0.66초·순간 300MB(풀린 뒤 70MB)를 쓴다. 그런데 메일 한 통을 열 때(find_mail), 본문 그림 한 장마다,
+# 화면이 90초마다 부르는 /api/course-staff 까지 저마다 파일을 통째로 다시 풀었다. 그림 여러 장은
+# 동시에 와서 300MB 가 겹쳐 쌓였고, 파이썬은 쓴 메모리를 운영체제에 다 돌려주지 않아 앱 메모리가
+# 켜 둘수록 늘었다(재는 동안 121MB → 181MB). 그래서 파일이 바뀌지 않았으면 한 번 푼 것을 나눠 쓰고,
+# 동시에 여럿이 와도 한 번만 풀게 잠근다. 한동안 아무도 안 쓰면 놓아 평소에는 70MB 도 들고 있지 않는다.
+# 돌려준 값은 여럿이 함께 보므로 고치지 않는다(고쳐야 하면 복사해서). get_emails 는 메일에 칸을 덧붙이므로
+# 따로 읽는다(파일이 바뀔 때만 읽고 캐시한다).
+_mail_store_lock = threading.Lock()
+_mail_store: dict[str, Any] = {}
+_MAIL_STORE_IDLE = 120.0  # 초. 메일 하나를 열고 그림·번역·답장까지 하는 동안은 들고 있는다
+_mail_store_timer = {"on": False}  # 놓기 타이머는 하나만 돈다
+
+
+def _mail_store_sweep() -> None:
+    with _mail_store_lock:
+        used = _mail_store.get("used")
+        left = _MAIL_STORE_IDLE - (time.monotonic() - used) if used is not None else 0
+        if left <= 0:
+            _mail_store.clear()
+            _mail_store_timer["on"] = False
+            return
+    timer = threading.Timer(left + 1.0, _mail_store_sweep)
+    timer.daemon = True
+    timer.start()
+
+
+def mail_snapshot(workspace: UserWorkspace) -> dict[str, Any]:
+    """emails.json 을 푼 것 (읽기 전용, 파일이 그대로면 다시 풀지 않는다). {"emails": [...], ...}"""
+    path = workspace.emails_log
+    stamp = (str(path), _file_stamp(path))
+    with _mail_store_lock:
+        if _mail_store.get("stamp") == stamp and _mail_store.get("data") is not None:
+            _mail_store["used"] = time.monotonic()
+            return _mail_store["data"]
+        # 새로 풀기 전에 옛것부터 놓는다 (옛것·새것이 함께 메모리에 있지 않게)
+        _mail_store.clear()
+        data = read_json(path, None)
+        if not isinstance(data, dict):
+            # 없거나 쓰는 중이라 못 읽었다: 담아 두지 않아 다음에 다시 읽는다
+            return {}
+        _mail_store.update(stamp=stamp, data=data, by_id=None, used=time.monotonic())
+        start = not _mail_store_timer["on"]
+        _mail_store_timer["on"] = True
+    if start:
+        _mail_store_sweep()
+    return data
+
+
 def find_mail(workspace: UserWorkspace, mail_id: str) -> dict[str, Any] | None:
-    data = read_json(workspace.emails_log, {})
-    emails = data.get("emails", []) if isinstance(data, dict) else []
-    for mail in emails:
-        if isinstance(mail, dict) and str(mail.get("id", "")) == mail_id:
-            return mail
-    return None
+    data = mail_snapshot(workspace)
+    with _mail_store_lock:
+        by_id = _mail_store.get("by_id") if _mail_store.get("data") is data else None
+        if by_id is None:
+            by_id = {}
+            for mail in data.get("emails", []) if isinstance(data.get("emails"), list) else []:
+                if isinstance(mail, dict):
+                    by_id.setdefault(str(mail.get("id", "")), mail)
+            if _mail_store.get("data") is data:
+                _mail_store["by_id"] = by_id
+    mail = by_id.get(mail_id)
+    # 여럿이 함께 보는 사본이라 겉만 복사해 준다 (부르는 쪽이 칸을 바꿔도 사본은 그대로)
+    return dict(mail) if mail is not None else None
 
 
 _IMAGE_EXT = {
@@ -4008,14 +4158,21 @@ def lms_timetable_plan(workspace: UserWorkspace) -> dict[str, Any]:
            · duplicate(LMS 에 같은 과목 분반이 둘인데 자료 수가 같음) · overlap(다른 수업과 시간이 겹침) · new(넣을 수 있음)
     """
     term = current_term_key()
+    enrolled = enrolled_courses(workspace).get(term, [])  # 포털 수강 목록. 있으면 짐작하지 않고 이것을 따른다
     lms = [c for c in get_course_state(workspace)["current"] if course_meta(c.get("name", ""))["term"] == term]
     materials = _lms_material_counts(workspace)
     catalogs: list[list[dict[str, Any]]] = []
     entries = get_timetable(workspace)["entries"]
     rows, unmatched = [], []
+    lms_ids: dict[int, dict[str, Any]] = {}
     for item in lms:
         name = str(item.get("name", ""))
         meta = course_meta(name)
+        official = _enrolled_match(name, enrolled)
+        if official and official["slots"]:
+            lms_ids[id(official)] = {"id": str(item.get("id", "")), "lmsTitle": meta["title"],
+                                     "materials": materials.get(_tt_norm(name), 0)}
+            continue
         en = _LMS_EN_RE.match(name)
         found = None
         # 학부 먼저, 못 찾으면 대학원 목록 (씨앗·캐시가 없으면 학교 사이트에서 한 번 받아 온다)
@@ -4044,6 +4201,23 @@ def lms_timetable_plan(workspace: UserWorkspace) -> dict[str, Any]:
             "materials": materials.get(_tt_norm(name), 0),
         })
 
+        if enrolled and not official:
+            rows[-1]["notEnrolled"] = True
+        elif official:
+            rows[-1].update(professor=official["professor"], credit=official["credit"])
+            lms_ids[id(official)] = {}
+    # 포털 과목: 시간·강의실·교수는 포털 값. LMS 에 아직 없는 과목도 넣는다
+    for official in reversed(enrolled):
+        link = lms_ids.get(id(official))
+        if link == {}:
+            continue  # 포털에 시간이 안 적혀 개설과목 시간으로 이미 넣었다
+        if not official["slots"]:
+            if link is None and not any(u["title"] == official["title"] for u in unmatched):
+                unmatched.append({"id": "", "title": official["title"], "section": official["section"]})
+            continue
+        rows.insert(0, {"id": f"portal:{official['courseNo']}-{official['section']}", "lmsTitle": official["title"],
+                        "materials": 0, **official, **(link or {})})
+
     def course_key(row: dict[str, Any]) -> str:
         return row["courseNo"] or _tt_norm(row["title"])
 
@@ -4053,7 +4227,7 @@ def lms_timetable_plan(workspace: UserWorkspace) -> dict[str, Any]:
     # 자료가 많은 과목부터 자리를 잡는다. 이미 자리 잡은 과목과 부딪치면: 자료가 적으면 바꾸기 전 과목(dropped),
     # 같으면 어느 쪽인지 모르니 둘 다 사용자에게 맡긴다(tie).
     kept: list[dict[str, Any]] = []
-    for row in sorted(rows, key=lambda r: -r["materials"]):
+    for row in [] if enrolled else sorted(rows, key=lambda r: -r["materials"]):
         rivals = [k for k in kept if collide(row, k)]
         more = [k for k in rivals if k["materials"] > row["materials"]]
         if not rivals:
@@ -4068,7 +4242,9 @@ def lms_timetable_plan(workspace: UserWorkspace) -> dict[str, Any]:
     for row in rows:
         mine = [e for e in entries if _tt_entry_names(e) & _tt_row_names(row)]
         ties = row.pop("tie", [])
-        if mine and all(any(_tt_same_slot(e, s) for e in mine) for s in row["slots"]):
+        if row.get("notEnrolled"):
+            row["state"] = "dropped"
+        elif mine and all(any(_tt_same_slot(e, s) for e in mine) for s in row["slots"]):
             row["state"] = "added"
         elif row.get("keptBy"):
             row["state"] = "dropped"  # 다른 분반이 시간표에 있어도 '변경 전' 이 더 정확한 말
@@ -4082,7 +4258,135 @@ def lms_timetable_plan(workspace: UserWorkspace) -> dict[str, Any]:
             row["state"] = "overlap" if clash else "new"
             if clash:
                 row["clash"] = clash
-    return {"ok": True, "term": term, "courses": rows, "unmatched": unmatched}
+    return {"ok": True, "term": term, "courses": rows, "unmatched": unmatched, "portal": bool(enrolled)}
+
+
+def _tt_same_text(a: Any, b: Any) -> bool:
+    return _tt_norm(str(a)) == _tt_norm(str(b))
+
+
+def portal_timetable_diff(workspace: UserWorkspace) -> dict[str, Any] | None:
+    """지금 시간표가 포털 수강 목록과 다른 곳. 같거나, '그대로 두기' 를 누른 뒤 달라진 것이 없으면 None.
+
+    저절로 고치지 않는다: 손으로 고친 시간표일 수 있다(휴강 뒤 바뀐 강의실 등). 화면이 다른 점을 보이고 사용자가 누르면
+    apply_portal_timetable 이 맞춘다. 포털에 없는 칸(근로장학·동아리)은 건드리지 않는다 — LMS 에 남은 '안 듣는 과목' 만 뺀다.
+    빈 칸(교수·학수번호)을 채우는 것만으로는 알리지 않는다. 맞출 때 함께 채운다.
+    """
+    import portal_courses
+
+    if demo_mode.active() or MULTI_USER_MODE:
+        return None
+    term = current_term_key()
+    enrolled = enrolled_courses(workspace).get(term, [])
+    raw = _timetable_raw(workspace)
+    entries = [e for e in raw.get("entries") or [] if isinstance(e, dict)]
+    if not enrolled or not entries:
+        return None  # 빈 시간표는 auto_fill_timetable 이 채운다
+    items: list[dict[str, Any]] = []
+    result: list[dict[str, Any]] = []
+    claimed: set[int] = set()
+    added: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    replaced: dict[int, dict[str, Any]] = {}
+
+    def when(slots: list[dict[str, Any]]) -> str:
+        return ", ".join(f"{portal_courses.DAYS[int(s['day'])]} {s['start']}~{s['end']}"
+                         for s in sorted(slots, key=lambda s: (int(s["day"]), s["start"])))
+
+    def exact(entry: dict[str, Any], slot: dict[str, Any]) -> bool:
+        return _tt_same_slot(entry, slot) and entry.get("end") == slot["end"]
+
+    for row in enrolled:
+        slots = row["slots"]
+        names = _tt_row_names(row)
+        mine = [e for e in entries if id(e) not in claimed and _tt_entry_names(e) & names]
+        if not mine and slots:
+            # 이름을 줄여 적은 칸('일물2')도 모든 시간이 똑같으면 그 과목이다
+            same = [e for e in entries if id(e) not in claimed and any(exact(e, s) for s in slots)]
+            mine = same if len(same) == len(slots) else []
+        claimed.update(id(e) for e in mine)
+        info = {"courseNo": row["courseNo"], "professor": row["professor"][:60], "credit": row["credit"]}
+        if not mine:
+            if slots and not any(_tt_overlaps(s, e) for s in slots for e in entries):
+                items.append({"kind": "add", "title": row["title"], "to": when(slots)})
+                added += [(row, s) for s in slots]
+            continue
+        changes = []
+        old = str(mine[0].get("professor", "")).strip()
+        if old and info["professor"] and not _tt_same_text(old, info["professor"]):
+            changes.append({"field": "교수", "from": old, "to": info["professor"]})
+        moved = bool(slots) and not (len(mine) == len(slots) and all(any(exact(e, s) for e in mine) for s in slots))
+        if moved:
+            changes.append({"field": "시간", "from": when(mine), "to": when(slots)})
+            first = mine[0]
+            keep = {k: first.get(k) for k in ("title", "color", "courseLabel") if first.get(k) is not None}
+            replaced[id(first)] = {"drop": [id(e) for e in mine], "rows": [
+                {**keep, "id": mine[i]["id"] if i < len(mine) and mine[i].get("id") else f"tt-{secrets.token_hex(5)}",
+                 "day": s["day"], "start": s["start"], "end": s["end"], "room": s["room"][:40],
+                 **{k: v for k, v in info.items() if v}} for i, s in enumerate(slots)]}
+        else:
+            rooms = []
+            for entry in mine:
+                slot = next((s for s in slots if exact(entry, s)), None)
+                room = slot["room"][:40] if slot else ""
+                before = str(entry.get("room", "")).strip()
+                if room and before and not _tt_same_text(before, room) and (before, room) not in rooms:
+                    rooms.append((before, room))
+                replaced[id(entry)] = {"drop": [id(entry)], "rows": [
+                    {**entry, **({"room": room} if room else {}), **{k: v for k, v in info.items() if v}}]}
+            changes += [{"field": "강의실", "from": a, "to": b} for a, b in rooms]
+        if changes:
+            items.append({"kind": "change", "title": row["title"], "changes": changes})
+
+    # LMS 에 남아 있지만 포털 수강 목록에 없는 과목이 시간표에 있으면 뺀다
+    gone: set[str] = set()
+    for item in get_course_state(workspace)["current"]:
+        name = str(item.get("name", "")) if isinstance(item, dict) else ""
+        if course_meta(name)["term"] == term and not _enrolled_match(name, enrolled):
+            en = _LMS_EN_RE.match(name)
+            gone |= _tt_names(course_meta(name)["title"]) | (_tt_names(en.group(1)) if en else set())
+    removed = {id(e): str(e.get("title", "")) for e in entries if id(e) not in claimed and _tt_names(e.get("title", "")) & gone}
+    items += [{"kind": "remove", "title": title} for title in dict.fromkeys(removed.values())]
+    if not items:
+        return None
+
+    dropped = set(removed) | {i for fix in replaced.values() for i in fix["drop"]}
+    for entry in entries:
+        if id(entry) in replaced:
+            result += replaced[id(entry)]["rows"]
+        elif id(entry) not in dropped:
+            result.append(entry)
+    for row, slot in added:
+        result.append({
+            "id": f"tt-{secrets.token_hex(5)}", "title": row["title"][:60], "day": slot["day"], "start": slot["start"],
+            "end": slot["end"], "room": slot["room"][:40], "color": _tt_color(result, _tt_row_names(row)), "courseLabel": "",
+            "credit": row["credit"], "courseNo": row["courseNo"], "professor": row["professor"][:60],
+        })
+    sign = hashlib.sha1(json.dumps([term, items], ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return {"sig": sign, "items": items, "skipped": raw.get("portalSkip") == sign, "entries": result}
+
+
+def portal_diff_view(workspace: UserWorkspace) -> dict[str, Any] | None:
+    """화면에 줄 것만. 비교가 실패해도 시간표는 나와야 한다."""
+    try:
+        diff = portal_timetable_diff(workspace)
+    except Exception as exc:
+        print(f"[시간표] 포털 수강 목록과 견주지 못했습니다: {exc}")
+        return None
+    return None if not diff or diff["skipped"] else {"sig": diff["sig"], "items": diff["items"]}
+
+
+def apply_portal_timetable(workspace: UserWorkspace, sign: str, skip: bool = False) -> dict[str, Any]:
+    """'포털대로 맞추기'(또는 '그대로 두기'). 화면에서 본 차이(sig)와 지금이 다르면 고치지 않는다."""
+    diff = portal_timetable_diff(workspace)
+    if not diff or diff["sig"] != sign:
+        raise ValueError("그사이 시간표가 바뀌었어요. 다시 확인해 주세요.")
+    if skip:
+        raw = _timetable_raw(workspace)
+        raw["portalSkip"] = sign
+        atomic_write_text(workspace.timetable_path, json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        _write_timetable(workspace, diff["entries"], str(_timetable_raw(workspace).get("semester", "")))
+    return {"ok": True, **get_timetable(workspace), "portalDiff": portal_diff_view(workspace)}
 
 
 def _lms_material_counts(workspace: UserWorkspace) -> dict[str, int]:
@@ -4168,7 +4472,9 @@ def auto_fill_timetable(workspace: UserWorkspace) -> dict[str, Any] | None:
                 "added": added,
                 # 분반이 둘인 과목은 한 번만 센다
                 "skipped": list(dict.fromkeys(row["title"] for row in plan["courses"] if row["state"] in ("duplicate", "overlap"))),
-                "dropped": list(dict.fromkeys(row["title"] for row in plan["courses"] if row["state"] == "dropped")),
+                # 포털 수강 목록을 따랐으면 짐작으로 뺀 것이 아니라서 알리지 않는다
+                "dropped": [] if plan["portal"] else list(dict.fromkeys(
+                    row["title"] for row in plan["courses"] if row["state"] == "dropped")),
             }
     raw = _timetable_raw(workspace)
     raw["lmsAutoTerm"] = term
@@ -4914,7 +5220,7 @@ def course_people_index(workspace: UserWorkspace, staff_rows: list[dict[str, Any
         for p in people
         if p.get("email") and re.search(r"학생|학부생|대학원생|student", str(p.get("role", "")) + str(p.get("dept", "")), re.I)
     }
-    mail = read_json(workspace.emails_log, {}) or {}
+    mail = mail_snapshot(workspace)  # 읽기만 한다
     senders: dict[str, str] = {}
     if isinstance(mail, dict):
         for m in mail.get("emails") or []:
@@ -4940,7 +5246,34 @@ def course_people_index(workspace: UserWorkspace, staff_rows: list[dict[str, Any
     return data
 
 
+_course_staff_cache: dict[str, Any] = {}
+
+
 def get_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
+    """_build_course_staff 를 기댄 파일들이 그대로면 다시 만들지 않는다.
+
+    화면이 90초마다 이것을 부르는데, 만들 때마다 34MB emails.json 을 풀어 순간 300MB 를 썼다
+    (2026-12-07 실측). 받는 쪽이 고쳐도 캐시가 상하지 않게 복사해서 준다(작은 표라 싸다).
+    """
+    import copy
+    import timetable_import
+
+    stamp = (
+        str(workspace.root),
+        demo_mode.active(),
+        current_term_key(),
+        timetable_import.current_term_value(),
+        _file_stamp(workspace.root / "course_staff.json"),
+        _file_stamp(workspace.directory_path),
+        _file_stamp(workspace.emails_log),
+        _file_stamp(workspace.catalog_path),
+    )
+    if _course_staff_cache.get("stamp") != stamp:
+        _course_staff_cache.update(stamp=stamp, data=_build_course_staff(workspace))
+    return copy.deepcopy(_course_staff_cache["data"])
+
+
+def _build_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
     """과목별 교수·조교 + 조직도에서 찾은 이메일.
 
     LMS 는 이름·학번만 준다. 조직도에서 이름이 같은 사람을 찾고, 여럿이면
@@ -4960,7 +5293,7 @@ def get_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
     faculty_emails = {str(p.get("email", "")).lower() for p in people if str(p.get("role", "")) == "교원"}
 
     # 주고받은 메일에 나온 주소: 동명이인 중 실제로 메일을 주고받은 사람을 고르는 데 쓴다
-    mail = read_json(workspace.emails_log, {}) if hasattr(workspace, "emails_log") else {}
+    mail = mail_snapshot(workspace) if hasattr(workspace, "emails_log") else {}  # 읽기만 한다
     known: set[str] = set()
     # 이름 → 메일에서 본 학교 주소. 조직도에 없는 사람(새 사용자는 교원만 있다)의 주소를 찾는 데 쓴다
     mail_names: dict[str, set[str]] = {}
@@ -5165,7 +5498,7 @@ def mail_ai_people(workspace: UserWorkspace, text: str = "") -> list[dict[str, A
                     r.get("dept"), "내 과목")
     people = directory_people(workspace)
     by_email = {str(p.get("email", "")).lower(): p for p in people if p.get("email")}
-    mail = read_json(workspace.emails_log, {}) or {}
+    mail = mail_snapshot(workspace)  # 읽기만 한다
     recent: list[tuple[str, str, str]] = []
     if isinstance(mail, dict):
         for m in mail.get("emails") or []:
@@ -6623,7 +6956,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_json(get_my_events(workspace))
             return
         if route == "/api/timetable":
-            self.send_json(get_timetable(workspace))
+            self.send_json({**get_timetable(workspace), "portalDiff": portal_diff_view(workspace)})
             return
         if route == "/api/timetable/lms-plan":
             # 이번 학기 LMS 과목과 개설과목의 수업 시간 ('시간표 편집' 위쪽 '내 LMS 과목')
@@ -6664,7 +6997,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 import email_reader
 
                 days = int(params.get("days", ["3"])[0] or 3)
-                data = read_json(workspace.emails_log, {})
+                data = mail_snapshot(workspace)
                 mails = data.get("emails", []) if isinstance(data, dict) else []
                 self.send_json({"ok": True, "items": email_reader.pending_replies(mails, days)})
             except Exception as exc:
@@ -6897,6 +7230,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if route == "/api/shelves":
             self.send_json(get_shelves(workspace))
             return
+        if route == "/api/my-info":
+            # 나의 정보 (student_portal): 모아 둔 파일과 연결 상태만 읽는다. 바깥 요청 없음
+            import student_portal
+
+            self.send_json(student_portal.overview(workspace.root))
+            return
         if route == "/api/claude-link":
             import claude_link
 
@@ -6925,7 +7264,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self.send_json(get_emails(workspace))
             return
         if route == "/api/course-state":
-            self.send_json(get_course_state(workspace))
+            self.send_json(course_state_view(workspace))
             return
         if route == "/api/course-staff":
             self.send_json(get_course_staff(workspace))
@@ -7159,6 +7498,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         "/api/autostart", "/api/background-sync",
         # Claude 연결(중계 서버 mcp.gudaling.dev)
         "/api/claude-link/enable", "/api/claude-link/pair", "/api/claude-link/revoke",
+        # 나의 정보: 학생포털(my.dgist.ac.kr)에 로그인·조회
+        "/api/my-info/connect", "/api/my-info/refresh", "/api/my-info/disconnect",
     }
     DEMO_MAIL_POST = {
         "/api/mark-read": "mark-read", "/api/mark-all-read": "mark-all-read", "/api/delete-email": "delete",
@@ -7199,7 +7540,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if action:
             payload = self.read_body_json()
             result = demo_mode.patch_mail(
-                workspace.emails_log, action, payload.get("uid"), str(payload.get("folder", "inbox")),
+                workspace.emails_log, action,
+                payload.get("uids") if isinstance(payload.get("uids"), list) else payload.get("uid"),
+                str(payload.get("folder", "inbox")),
                 seen=payload.get("seen", True), starred=payload.get("starred", True),
                 permanent=payload.get("permanent"),
             )
@@ -7230,7 +7573,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
         claude_link.wake()
         # 경로가 바뀌었으니 화면 서버가 들고 있던 목록을 버린다
-        for cache in (_files_cache, _emails_cache, _directory_cache, _people_cache):
+        for cache in (_files_cache, _emails_cache, _directory_cache, _people_cache, _course_staff_cache, _mail_store):
             cache.clear()
         self.send_json({"ok": True, **demo_mode.status()})
 
@@ -7541,7 +7884,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 replied_to = str(payload.get("inReplyTo", "")).strip()
                 if replied_to:
                     try:
-                        mails = (read_json(workspace.emails_log, {}) or {}).get("emails") or []
+                        mails = mail_snapshot(workspace).get("emails") or []
                         ids = [str(m.get("id")) for m in mails if isinstance(m, dict) and m.get("folder") == "inbox"
                                and str(m.get("messageId") or "").strip() == replied_to]
                         if ids:
@@ -7665,6 +8008,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
                 uid = payload.get("uid")
                 folder = str(payload.get("folder", "inbox"))
+                many = payload.get("uids") if route == "/api/delete-email" else None
+                if isinstance(many, list):
+                    # 여러 통 지우기: 번호를 모르는(방금 휴지통으로 간) 메일은 빼고 한 번에
+                    many = [int(u) for u in many if str(u).strip().isdigit()]
+                    if not many:
+                        self.send_json({"ok": False, "pendingTrash": True, "message": "방금 휴지통으로 옮긴 메일이에요. 메일을 다시 받은 뒤(잠시 뒤) 해 주세요."}, HTTPStatus.CONFLICT)
+                        return
+                    uid = many[0]
                 if route != "/api/mark-all-read" and uid in (None, "", "null"):
                     self.send_json({"ok": False, "pendingTrash": True, "message": "방금 휴지통으로 옮긴 메일이에요. 메일을 다시 받은 뒤(잠시 뒤) 해 주세요."}, HTTPStatus.CONFLICT)
                     return
@@ -7684,23 +8035,24 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     # 휴지통 안에서 지우는 것은 되돌릴 수 없다.
                     # 화면에서 한 번 더 확인받은 경우에만 permanent 가 온다.
                     permanent = bool(payload.get("permanent"))
-                    result = email_reader.delete_message(int(uid), folder, permanent)
+                    target = many if isinstance(many, list) else int(uid)
+                    result = email_reader.delete_message(target, folder, permanent)
                     if not result.get("ok") and result.get("needsConfirm"):
                         self.send_json(result)
                         return
                     if permanent:
-                        patch_email_local(workspace, int(uid), folder, remove=True)
+                        patch_email_local(workspace, target, folder, remove=True)
                     else:
                         # 서버 휴지통에서의 새 번호는 이 서버(UIDPLUS 없음)가 알려 주지 않는다.
                         # 우선 이 컴퓨터에서 휴지통으로 옮겨 보여 주고, 메일을 다시 받아 진짜 번호로 바꾼다.
-                        patch_email_local(workspace, int(uid), folder, to_trash=True)
-                        try:
-                            start_task(workspace, "emails", auto=True)
-                        except Exception:
-                            pass
+                        patch_email_local(workspace, target, folder, to_trash=True)
+                        _refresh_mail_soon(workspace)
+                    count = len(many) if isinstance(many, list) else 1
                     self.send_json({
                         "ok": True,
-                        "message": "완전히 지웠습니다." if permanent else "휴지통으로 옮겼습니다.",
+                        "count": count,
+                        "message": ("완전히 지웠습니다." if permanent else "휴지통으로 옮겼습니다.") if count == 1
+                        else (f"{count}통을 완전히 지웠습니다." if permanent else f"{count}통을 휴지통으로 옮겼습니다."),
                     })
             except Exception as exc:
                 self.send_json({"ok": False, "message": f"작업 실패: {exc}"}, HTTPStatus.BAD_REQUEST)
@@ -7760,9 +8112,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
                 payload = self.read_body_json()
                 target = str(payload.get("id", ""))
-                data = read_json(workspace.emails_log, {})
-                mails = data.get("emails", []) if isinstance(data, dict) else []
-                found = next((m for m in mails if str(m.get("id")) == target), None)
+                found = find_mail(workspace, target)
                 if not found:
                     raise ValueError("메일을 찾지 못했습니다.")
                 text = found.get("body") or found.get("snippet") or ""
@@ -7822,10 +8172,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 elif route == "/api/mail/folder-create":
                     self.send_json(email_reader.create_mail_folder(str(payload.get("name", ""))))
                 else:  # reminder — 초안만 만들어 돌려준다 (보내기는 사용자가 확인 후)
-                    data = read_json(workspace.emails_log, {})
-                    mails = data.get("emails", []) if isinstance(data, dict) else []
                     target = str(payload.get("id", ""))
-                    found = next((m for m in mails if str(m.get("id")) == target), None)
+                    found = find_mail(workspace, target)
                     if not found:
                         raise ValueError("메일을 찾지 못했습니다.")
                     self.send_json({"ok": True, "draft": email_reader.build_reminder(found)})
@@ -8009,6 +8357,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
+        if route == "/api/timetable/portal":
+            # 포털 수강 목록대로 맞추기 {sig} / 그대로 두기 {sig, skip: true}
+            try:
+                body = self.read_body_json()
+                self.send_json(apply_portal_timetable(workspace, str(body.get("sig", "")), bool(body.get("skip"))))
+            except Exception as exc:
+                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         if route == "/api/timetable/lms-seen":
             self.send_json(dismiss_lms_auto_notice(workspace))
             return
@@ -8047,6 +8403,21 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self.send_json(save_shelves(workspace, self.read_body_json()))
             except Exception as exc:
                 self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        if route in ("/api/my-info/connect", "/api/my-info/refresh", "/api/my-info/disconnect"):
+            # 나의 정보: 포털 연결은 로그인 창을 띄워 사용자가 본인인증·2차 인증을 마치게 한다 (student_portal 설명)
+            import student_portal
+
+            if route.endswith("/connect"):
+                config = read_config(workspace)
+                ok, message = student_portal.start_connect(
+                    workspace.root, str(config.get("LMS_ID") or ""), str(config.get("LMS_PASSWORD") or ""))
+            elif route.endswith("/refresh"):
+                ok, message = student_portal.start_refresh(workspace.root)
+            else:
+                student_portal.forget(workspace.root)
+                ok, message = True, "포털 연결을 끊었어요. 모아 둔 정보는 남겨 둡니다."
+            self.send_json({**student_portal.overview(workspace.root), "ok": ok, "message": message})
             return
         if route in ("/api/claude-link/enable", "/api/claude-link/pair", "/api/claude-link/revoke"):
             import claude_link

@@ -221,7 +221,7 @@ describe("PC 쪽 주소", () => {
 });
 
 describe("MCP 도구", () => {
-	it("도구 13개, 이름·주석", async () => {
+	it("도구 14개, 이름·주석", async () => {
 		const secret = randomSecret();
 		const token = await connectClaude(secret);
 		await mcp(token, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
@@ -237,6 +237,7 @@ describe("MCP 도구", () => {
 				"delete_deadline",
 				"get_deadline",
 				"get_material",
+				"get_student_record",
 				"list_deadlines",
 				"list_folders",
 				"list_materials",
@@ -246,7 +247,8 @@ describe("MCP 도구", () => {
 				"update_material",
 			].sort(),
 		);
-		for (const name of ["list_materials", "search_materials", "get_material", "list_folders", "list_deadlines", "get_deadline"]) {
+		for (const name of ["list_materials", "search_materials", "get_material", "list_folders", "list_deadlines", "get_deadline",
+			"get_student_record"]) {
 			expect(byName[name].annotations.readOnlyHint, name).toBe(true);
 		}
 		for (const name of ["update_material", "update_deadline", "complete_deadline", "delete_deadline"]) {

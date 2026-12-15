@@ -77,6 +77,9 @@ hiddenimports = [
     "system_clipboard",
     # Claude 연결 (app.main 이 함수 안에서 불러온다). websockets 는 google-genai 도 쓰지만 sync 쪽은 이것만 쓴다
     "claude_link",
+    # 나의 정보(학생포털). app.main·web_ui·claude_link 가 함수 안에서 불러온다
+    "student_portal",
+    "portal_courses",
     "websockets.sync.client",
     "ai_cli",
     "winrt.windows.storage",

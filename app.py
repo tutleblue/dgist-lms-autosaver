@@ -989,6 +989,13 @@ def _wait_threads(before: set, limit_seconds: float) -> None:
         thread.join(max(1.0, deadline - time.monotonic()))
 
 
+def _portal_root():
+    """나의 정보 자동 갱신이 쓸 데이터 폴더. 체험 중·여러 사람 모드에서는 포털에 묻지 않는다."""
+    if web_ui.MULTI_USER_MODE or web_ui.demo_mode.active():
+        return None
+    return web_ui.workspace_for_user("local").root
+
+
 def _refresh_background_sync() -> None:
     if web_ui.MULTI_USER_MODE or web_ui.demo_mode.active():
         return
@@ -1258,6 +1265,10 @@ def main() -> None:
         import claude_link
 
         claude_link.start()
+        # 나의 정보: 포털에 연결해 둔 사람만 15분마다 세션을 보고 6시간마다 다시 모은다 (student_portal.start_keeper)
+        import student_portal
+
+        student_portal.start_keeper(_portal_root)
         if os.name != "nt":
             # 맥·리눅스 '컴퓨터를 켤 때 Daling 켜기' 를 켜 둔 사람만: AppImage 를 옮겼으면 자동 시작 파일을 새 자리로
             import autostart

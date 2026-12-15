@@ -183,7 +183,10 @@ export function buildServer(deps: ToolDeps): McpServer {
 			instructions:
 				"Daling holds a DGIST student's LMS course materials and assignment deadlines, synced to the Daling app on their computer. " +
 				"Times are Korea time (+09:00). LMS assignments come from the LMS and can only be hidden or restored here; " +
-				"deadlines the user adds ('my:' ids) can also be edited and completed. Data is only reachable while Daling is open on the user's computer.",
+				"deadlines the user adds ('my:' ids) can also be edited and completed. " +
+				"get_student_record returns the student's own record from the DGIST student portal (my.dgist.ac.kr) as Daling last saved it: " +
+				"enrollment, courses by term, grades and GPA, exams, class cancellations/make-ups, scholarships and facility bookings. " +
+				"Data is only reachable while Daling is open on the user's computer.",
 		},
 	);
 
@@ -575,6 +578,59 @@ export function buildServer(deps: ToolDeps): McpServer {
 			const res = await runWrite("deadlines.hide", { id: args.id, hidden: false });
 			if (!res.ok) return fail(res.error.code, res.error.message);
 			return ok(formatDeadline(res.data as RawDeadline, now()));
+		},
+	);
+
+	// ----- 나의 정보 (학생포털) -----
+
+	server.registerTool(
+		"get_student_record",
+		{
+			title: "Get my student record",
+			description:
+				"The user's own record from the DGIST student portal, as Daling last collected it (see updatedAt; Daling refreshes it " +
+				"every few hours while the portal login is alive). Sections: profile (name, student number, department, year, status, " +
+				"admission), semesters, courses (by term, with professor, credits, category and class times), grades (overall GPA on a 4.3 " +
+				"scale, percentile score, credits by area, per-term GPA, every graded course), gradeWindow (when this term's grades open), " +
+				"exams (date, period, room), makeups (cancelled and make-up classes), scholarships (monthly payments in KRW), " +
+				"reservations (facility bookings), globalPrograms, graduationSimulations, laborPayments. " +
+				"Phone numbers, birth date, address and bank details are never collected. If connected is false, the portal login has " +
+				"expired: the data may be old, and the user can reconnect in Daling > 나의 정보.",
+			inputSchema: z.object({
+				sections: z
+					.array(
+						z.enum([
+							"profile",
+							"semesters",
+							"courses",
+							"grades",
+							"gradeWindow",
+							"exams",
+							"makeups",
+							"scholarships",
+							"reservations",
+							"globalPrograms",
+							"graduationSimulations",
+							"laborPayments",
+						]),
+					)
+					.max(12)
+					.optional()
+					.describe("Only these sections. Leave out for all of them."),
+				term: z
+					.string()
+					.max(20)
+					.optional()
+					.describe("Only this term in courses, grades, exams and make-ups, written like '2026/2학기' or '2026/1'."),
+			}),
+			annotations: { ...READ, title: "Get my student record" },
+		},
+		async (args) => {
+			const res = await run("student.info", { sections: args.sections ?? [], term: args.term ?? "" });
+			if (!res.ok) return fail(res.error.code, res.error.message);
+			const data = (res.data ?? {}) as Record<string, unknown>;
+			if (typeof data.updatedAt === "string") data.updatedAt = toSeoulIso(data.updatedAt);
+			return ok({ now: nowSeoulIso(now()), ...data });
 		},
 	);
 

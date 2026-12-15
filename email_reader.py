@@ -2370,16 +2370,30 @@ def load_draft(uid: int, folder_key: str = "draft", max_attach: int = 0) -> dict
     }
 
 
-def delete_message(uid: int, folder_key: str = "inbox", permanent: bool = False) -> dict:
-    """메일을 휴지통으로 옮긴다.
+def delete_message(uid: int | list, folder_key: str = "inbox", permanent: bool = False) -> dict:
+    """메일(한 통 또는 여러 통)을 휴지통으로 옮긴다.
 
     이미 휴지통에 있는 메일은 옮길 곳이 없다. 그대로 지우면 영영 사라지므로
     permanent=True 로 분명히 말했을 때만 지운다.
+
+    여러 통은 한 번에: 폴더 목록 1번, SELECT 1번, 'UID COPY 1,2,3' 1번, 'UID STORE' 1번.
+    예전에는 한 통마다 요청·폴더 목록 3번·복사·표시를 따로 했고, 지울 때마다 띄운 메일 가져오기가
+    연결 잠금을 1.3~1.9초 쥐어(2026-12-05 실측, 718통) 다음 통이 그만큼 기다렸다 — 10통에 20초쯤.
     """
+    uids = sorted({int(u) for u in (uid if isinstance(uid, (list, tuple, set)) else [uid])})
+    if not uids:
+        return {"ok": True, "uids": [], "permanent": bool(permanent)}
+    uid_set = ",".join(str(u) for u in uids)
     with imap_session() as client:
-        raw = _folder_raw(client, folder_key) or "INBOX"
+        folders = client.list_folders()
+
+        def find(keyword: str) -> str | None:
+            return next((raw for raw, decoded in folders if keyword in decoded), None)
+
+        keyword = {"sent": "보낸", "promo": "광고", "spam": "스팸", "draft": "임시", "trash": "지운"}.get(folder_key)
+        raw = "INBOX" if folder_key == "inbox" or not keyword else (find(keyword) or "INBOX")
         client.select_folder(raw)
-        trash = client.find_folder("지운") or client.find_folder("Trash")
+        trash = find("지운") or find("Trash")
         in_trash = bool(trash) and trash == raw
 
         if in_trash and not permanent:
@@ -2395,11 +2409,12 @@ def delete_message(uid: int, folder_key: str = "inbox", permanent: bool = False)
             # 예전에는 복사 결과를 보지 않아, 복사가 실패해도 메일이 목록에서 그냥 사라졌다.
             if not trash:
                 raise RuntimeError("메일 서버에서 휴지통(지운편지함)을 찾지 못해 지우지 않았습니다.")
-            if not client.copy_to(int(uid), trash):
+            if not client.copy_to(uid_set, trash):
                 raise RuntimeError("휴지통으로 옮기지 못해 지우지 않았습니다.")
-        client.store_flag(int(uid), r"\Deleted", add=True)
-        client.expunge_uid(int(uid))
-    return {"ok": True, "uid": uid, "permanent": bool(permanent)}
+        client.store_flag(uid_set, r"\Deleted", add=True)
+        for one in uids:
+            client.expunge_uid(one)
+    return {"ok": True, "uid": uids[0], "uids": uids, "permanent": bool(permanent)}
 
 
 def restore_message(uid: int, folder_key: str = "trash") -> dict:

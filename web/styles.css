@@ -1,7 +1,3 @@
-/* 글꼴: 웹폰트(@import Lora·Inter)를 뺐다 (디자인 검토 2026-10-14).
-   둘 다 한글이 없어 숫자만 Lora·한글은 다른 명조로 섞여 그려졌고, 처음 켤 때·오프라인이면 받지 못해 글꼴이 바뀌었다.
-   이제 Windows 기본(Segoe UI + 맑은 고딕, 있으면 Pretendard) 하나로 쓰고, 숫자는 tabular-nums 로 맞춘다. */
-
 :root {
   --bg: #faf9f5;
   --bg-deep: #f0eee6;
@@ -11,13 +7,10 @@
   --border-strong: #cfc9b8;
   --text: #1f1e1d;
   --text-soft: #5d5a52;
-  /* 흐린 글자도 정보다: 흰색 5.39·바탕 5.11·깊은 바탕 4.64:1 (예전 #8b877c 는 3.59:1) */
-  --text-faint: #6e6a61;
-  /* 강조색은 앱의 마스코트 달구의 파랑(#5a82c8)에서 가져와 흰 글자가 올라가도 읽히게 낮췄다.
-     흰 글자 5.2:1 이라 채운 단추·배지에 바로 쓴다. 예전 테라코타 #c0674a 는 3.98:1 이었다. */
-  --accent: #3e6bb9;
-  --accent-strong: #2e4f89;
-  --accent-soft: #e8eef8;
+  --text-faint: #8b877c;
+  --accent: #c0674a;
+  --accent-strong: #9c4e33;
+  --accent-soft: #f6e9e3;
   --green: #4f7a55;
   --green-soft: #e8efe7;
   --amber: #a37413;
@@ -26,9 +19,8 @@
   --violet-soft: #efe9fa;
   --red: #a63440;
   --red-soft: #f8e6e6;
-  /* 정보 파랑이 강조 파랑과 겹치지 않게 청록 쪽으로 비킨다 (남색 테마와 같은 방법) */
-  --blue: #3f7f8c;
-  --blue-soft: #e3f0f1;
+  --blue: #4d7192;
+  --blue-soft: #e7eef4;
   /* 옛 로고 그림(.bp-*) 색: 베이지 바탕 + 노릇한 주황 */
   --bp-bg: #faf6ec;
   --bp-body: #f7be3c;
@@ -37,10 +29,9 @@
   --radius: 14px;
   --radius-sm: 9px;
   --shadow: 0 1px 2px rgba(31, 30, 29, 0.035), 0 10px 28px -12px rgba(31, 30, 29, 0.10);
-  /* 제목도 본문과 같은 고딕 한 벌 (이름은 그대로 두어 쓰는 곳을 고치지 않는다). 웹폰트(Lora·Inter)는 디자인 검토(2026-10-14)로 뺐다.
-     앞은 Windows 글꼴, 뒤는 맥 글꼴(-apple-system·Apple SD Gothic Neo). 없는 글꼴은 건너뛴다 */
-  --font-sans: "Pretendard", "Segoe UI", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", system-ui, sans-serif;
-  --font-serif: var(--font-sans);
+  /* 앞은 Windows 글꼴, 뒤는 맥 글꼴(-apple-system·Apple SD Gothic Neo·AppleMyungjo). 없는 글꼴은 건너뛰므로 Windows 화면은 그대로다 */
+  --font-serif: "Lora", "Noto Serif KR", "AppleMyungjo", Georgia, serif;
+  --font-sans: "Inter", "Pretendard", "Segoe UI", "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", system-ui, sans-serif;
 }
 
 /* 화이트 테마: 순백 배경 + 코랄 유지 (클로드 크림 대비 더 밝고 중립적) */
@@ -53,8 +44,8 @@
   --border-strong: #d0d3d9;
   --text: #16181d;
   --text-soft: #545963;
-  --text-faint: #686e79;
-  --accent-soft: #e8eef8;
+  --text-faint: #888e99;
+  --accent-soft: #fbeee8;
   --green-soft: #e7f3ea;
   --amber-soft: #fbf1d8;
   --red-soft: #fbe6e6;
@@ -71,12 +62,10 @@
   --border-strong: #54514a;
   --text: #e8e6df;
   --text-soft: #b5b1a6;
-  /* 카드 4.88·깊은 바탕 6.15:1 (예전 3.64:1) */
-  --text-faint: #a19d92;
-  /* 채운 단추의 흰 글자 4.6:1. 어두운 바탕 위 강조 글자는 밝은 --accent-strong 으로 */
-  --accent: #4774c2;
-  --accent-strong: #9dbaea;
-  --accent-soft: #2c3546;
+  --text-faint: #8a867b;
+  --accent: #c0674a;
+  --accent-strong: #dd8b6b;
+  --accent-soft: #40312a;
   --green: #8fb58f;
   --green-soft: #2d392d;
   --amber: #d2a44a;
@@ -85,8 +74,8 @@
   --violet-soft: #332c47;
   --red: #e08585;
   --red-soft: #442a2a;
-  --blue: #7fb8bf;
-  --blue-soft: #263b3e;
+  --blue: #92b2d8;
+  --blue-soft: #2c3848;
   /* 다크에서는 바탕을 어둡게 낮추고 로고는 살짝 더 밝게 */
   --bp-bg: #f3edde;
   --bp-body: #f7be3c;
@@ -1853,6 +1842,17 @@ select:focus {
   grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
   gap: 13px;
 }
+
+/* 이번 학기 · 지난 학기 · 수강 목록에 없는 과목 */
+.course-group {
+  grid-column: 1 / -1;
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px;
+  margin-top: 14px;
+}
+.course-group:first-child { margin-top: 0; }
+.course-group h2 { font-size: 15px; font-weight: 700; }
+.course-group span { font-size: 12.5px; color: var(--text-soft); }
+.course-group p { flex-basis: 100%; margin: 0; font-size: 12.5px; color: var(--text-soft); }
 
 .course-card {
   background: var(--surface);
@@ -4853,6 +4853,9 @@ tbody tr:hover {
 .cal-event { background: var(--violet); }
 .cal-school { background: var(--amber); }
 .cal-done { background: var(--green); }
+/* 나의 정보(학생포털)에서 온 것: 시험은 놓치면 안 되니 가장 진하게, 휴보강·예약은 청록 */
+.cal-exam { background: var(--text); }
+.cal-class, .cal-reserve { background: #2f9a94; }
 
 .calendar-grid {
   display: grid;
@@ -4947,6 +4950,12 @@ tbody tr:hover {
 .cal-chip.cal-event { background: var(--violet-soft); color: var(--violet); }
 .cal-chip.cal-school { background: var(--amber-soft); color: var(--amber); font-weight: 700; }
 .cal-chip.cal-done { background: var(--green-soft); color: var(--green); }
+.cal-chip.cal-exam { background: var(--text); color: var(--bg); font-weight: 700; }
+.cal-chip.cal-class, .cal-chip.cal-reserve {
+  background: rgba(47, 154, 148, 0.16);
+  color: #23807a;
+  color: color-mix(in srgb, #2f9a94 65%, var(--text));
+}
 /* 학사일정: 학교가 정한 일정이라 눈에 덜 띄게 */
 .cal-chip.cal-academic {
   background: var(--surface-soft);
@@ -5244,6 +5253,15 @@ tbody tr:hover {
   margin: 6px 0 0; font-size: 12px; color: var(--accent-strong);
 }
 .tt-auto-note[hidden] { display: none; }
+.tt-portal {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px;
+  margin: 0 0 12px; padding: 10px 14px; font-size: 12.5px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--surface-soft, rgba(0, 0, 0, 0.03));
+}
+.tt-portal-main { flex: 1 1 260px; min-width: 0; }
+.tt-portal ul { margin: 4px 0 0; padding: 0; list-style: none; color: var(--text-soft); line-height: 1.6; overflow-wrap: anywhere; }
+.tt-portal li b { color: var(--text); font-weight: 600; }
+.tt-portal-actions { display: flex; gap: 6px; }
 .tt-auto-note .button { padding: 2px 9px; font-size: 11.5px; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -7422,7 +7440,7 @@ button.meal-title:hover { text-decoration: underline; }
   --border-strong: #c7cfdc;
   --text: #1b2130;
   --text-soft: #4f5a6e;
-  --text-faint: #5f6b80;
+  --text-faint: #8490a3;
   --accent: #3e63a6;
   --accent-strong: #2d4c85;
   --accent-soft: #e6ecf6;
@@ -8936,7 +8954,15 @@ body.tour-open { overflow: hidden; }
 
 /* ===== 인사말 (명조체 한 줄 + 불꽃 표시 + 오늘 요약) ===== */
 .hero-greeting { display: flex; align-items: center; gap: 12px; }
-.hero-panel .hero-sub { margin: 2px 0 0 0; font-size: 13.5px; color: var(--text-soft); }
+.hero-spark {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  color: var(--accent);
+  animation: hero-spark-in 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes hero-spark-in { from { transform: rotate(-90deg) scale(0.4); opacity: 0; } to { transform: none; opacity: 1; } }
+.hero-panel .hero-sub { margin: 2px 0 0 38px; font-size: 13.5px; color: var(--text-soft); }
 /* 나우바 펼침: 시험 기간 달구 카드 */
 .now-dalgu { display: flex; align-items: center; gap: 10px; padding: 4px 2px 2px; }
 .now-dalgu-pet {
@@ -8982,6 +9008,7 @@ body.tour-open { overflow: hidden; }
 @media (prefers-reduced-motion: reduce) {
   .now-dalgu-pet img, .now-dalgu.hop .now-dalgu-pet { animation: none !important; }
 }
+@media (prefers-reduced-motion: reduce) { .hero-spark { animation: none; } }
 
 /* D-day 아래 '다음에 챙길 것' */
 .dday-next { display: block; margin-top: 3px; font-size: 11.5px; color: var(--text-faint); }
@@ -10430,6 +10457,8 @@ body.mail-resizing iframe { pointer-events: none; } /* 끄는 중 본문 iframe 
   .cal-chip.cal-event { background: var(--violet); }
   .cal-chip.cal-school { background: var(--amber); }
   .cal-chip.cal-done { background: var(--green); }
+  .cal-chip.cal-exam { background: var(--text); color: transparent; }
+  .cal-chip.cal-class, .cal-chip.cal-reserve { background: #2f9a94; color: transparent; }
   .cal-chip.cal-mine { background: var(--blue); }
   .cal-chip.cal-academic { background: var(--text-faint); }
   .calendar-legend { gap: 6px 12px; font-size: 11.5px; }
@@ -11235,6 +11264,8 @@ html.log-open .log-close { display: grid; flex: none; }
 #eventsList .event-kind.tone-blue { background: rgba(79, 134, 198, 0.16); background: color-mix(in srgb, #4f86c6 16%, transparent); color: #3f76b6; }
 #eventsList .event-kind.tone-amber { background: rgba(212, 154, 42, 0.18); background: color-mix(in srgb, #d49a2a 18%, transparent); color: #a8761a; }
 #eventsList .event-kind.tone-green { background: rgba(79, 154, 106, 0.16); background: color-mix(in srgb, #4f9a6a 16%, transparent); color: #3f8a5a; }
+#eventsList .event-kind.tone-ink { background: var(--text); color: var(--bg); }
+#eventsList .event-kind.tone-teal { background: rgba(47, 154, 148, 0.16); color: #23807a; color: color-mix(in srgb, #2f9a94 65%, var(--text)); }
 #eventsList .event-kind.tone-coral { background: var(--accent-soft); color: var(--accent-strong); }
 
 /* ===== 대시보드 반쪽 카드 비율 (2026-10-14 사용자 스크린샷 '비율이 안 맞음') =====
@@ -11303,119 +11334,6 @@ html.custom-frame body { height: 100%; overflow: hidden; }
 /* 설정은 창 맨 위부터 덮는 판(position:fixed; top:0)이라 막대가 다시 창 끝까지 올라갔다 → 상단 바 아래부터 */
 .custom-frame #view-settings { top: var(--topbar-h, 61px); }
 
-
-/* ===== 디자인 검토 반영 (2026-10-14) ===== */
-
-/* 시간표 칸: 진하게 칠하고 흰 글자를 올리던 것을, 옅은 바탕 + 왼쪽 띠 + 본문 글자색으로.
-   흰 글자는 12색 중 9색이 4.5:1 미만이었고(coral 3.12·amber 3.25), 보조 줄은 9.5px·opacity 0.9 였다.
-   과목 색은 띠와 옅은 바탕으로 그대로 구분된다. 색 고르기 동그라미(.tt-color)는 진한 색 그대로. */
-.tone-coral { --tone: #d97757; }
-.tone-blue { --tone: #5b7da8; }
-.tone-green { --tone: #5e8b5e; }
-.tone-amber { --tone: #b8860b; }
-.tone-violet { --tone: #7c6bab; }
-.tone-teal { --tone: #3f8f8a; }
-.tone-rose { --tone: #c0587a; }
-.tone-olive { --tone: #7a8636; }
-.tone-indigo { --tone: #4f5bb0; }
-.tone-plum { --tone: #95579a; }
-.tone-sky { --tone: #2f86ad; }
-.tone-brown { --tone: #8a6446; }
-.tt-col .tt-block {
-  background: color-mix(in srgb, var(--tone, var(--accent)) 16%, var(--surface));
-  border-left: 3px solid var(--tone, var(--accent));
-  border-radius: 3px 6px 6px 3px;
-  color: var(--text);
-}
-.tt-col .tt-block:hover { opacity: 1; background: color-mix(in srgb, var(--tone, var(--accent)) 26%, var(--surface)); }
-[data-theme="dark"] .tt-col .tt-block { background: color-mix(in srgb, var(--tone, var(--accent)) 17%, var(--surface)); }
-[data-theme="dark"] .tt-col .tt-block:hover { background: color-mix(in srgb, var(--tone, var(--accent)) 24%, var(--surface)); }
-.tt-col .tt-block strong { font-size: 12px; }
-.tt-col .tt-block span,
-.tt-col .tt-block em,
-.tt-col .tt-block .tt-prof { font-size: 11px; opacity: 1; color: var(--text-soft); }
-
-/* 대시보드 요약: 숫자 카드 네 장 → '다가오는 마감' 목록이 첫 줄, 강의·새 메일은 한 줄 요약.
-   2x2 로 접히면 카드 하나가 숫자 하나만 담고(158px), 어떤 마감인지는 마우스를 올려야 보였다.
-   '전체 자료' 수는 대시보드에서 뺐다(자료 화면·사이드바에 있다). */
-#metricsStage .metrics-grid,
-#metricsStage.peek-open .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-#metricsStage .metric-icon,
-#metricsStage .metrics-grid .metric-card[data-peek="files"] { display: none; }
-#metricsStage [data-peek="deadlines"] {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: minmax(118px, auto) minmax(0, 1fr);
-  column-gap: 22px;
-  align-content: start;
-}
-#metricsStage [data-peek="deadlines"] > .metric-label,
-#metricsStage [data-peek="deadlines"] > strong,
-#metricsStage [data-peek="deadlines"] > small { grid-column: 1; opacity: 1; }
-#metricsStage [data-peek="deadlines"] > strong { font-size: 30px; }
-#metricsStage [data-peek="deadlines"] .metric-inline {
-  position: static;
-  grid-column: 2;
-  grid-row: 1 / span 3;
-  opacity: 1;
-  transform: none;
-  pointer-events: auto;
-  max-height: 172px;
-}
-#metricsStage [data-peek="deadlines"] .peek-row { animation: none; padding: 5px 2px; }
-#metricsStage [data-peek="deadlines"] .peek-main strong { font-size: 13px; }
-#metricsStage [data-peek="deadlines"] .peek-main span { font-size: 11.5px; }
-#metricsStage .metric-card:not([data-peek="deadlines"]) {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 12px 16px;
-}
-#metricsStage .metric-card:not([data-peek="deadlines"]) > strong { order: -1; font-size: 20px; margin: 0; }
-#metricsStage .metric-card:not([data-peek="deadlines"]) .metric-label {
-  font-size: 13px; text-transform: none; letter-spacing: 0; color: var(--text);
-}
-#metricsStage .metric-card:not([data-peek="deadlines"]) > small { margin-left: auto; text-align: right; }
-#metricsStage .metric-card:not([data-peek="deadlines"]) .metric-inline { display: none; }
-#metricsStage .metric-card:not([data-peek="deadlines"]):hover > * { opacity: 1; }
-@media (max-width: 640px) {
-  #metricsStage [data-peek="deadlines"] { grid-template-columns: minmax(0, 1fr); }
-  #metricsStage [data-peek="deadlines"] .metric-inline { grid-column: 1; grid-row: auto; margin-top: 10px; }
-  #metricsStage .metrics-grid { grid-template-columns: minmax(0, 1fr); }
-}
-
-/* 숫자는 글자 폭을 맞춰 바뀔 때 흔들리지 않게 */
-.metric-card strong,
-.nowbar-time,
-.dday-count strong,
-.hero-greeting { font-variant-numeric: tabular-nums; }
-
-/* 로그인·연결 끊김 알림 (본문 맨 위): 한 줄로 */
-.alert-banner.auth-banner { align-items: center; padding: 10px 14px; margin-bottom: 14px; }
-.auth-banner .alert-icon { width: 28px; height: 28px; border-radius: 8px; }
-.auth-banner .alert-body strong { margin: 0; font-size: 14px; }
-.auth-banner .alert-actions { display: flex; flex-direction: row; gap: 8px; align-items: center; }
-
-/* 설정 › 화면: 테마 고르기 */
-.st-theme { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.st-theme-opt {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 8px 14px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--text-soft);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.st-theme-opt .icon { width: 16px; height: 16px; }
-.st-theme-opt:hover { border-color: var(--border-strong); color: var(--text); }
-.st-theme-opt.on { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); }
-.st-theme-note { flex-basis: 100%; margin: 4px 2px 0; font-size: 12px; color: var(--text-faint); }
 /* ===== 체험 모드 (demo_mode.py, 2026-10-15) =====
    체험 중에는 창 맨 위 띠(모든 화면, 메일함 포함)와 상단 바 알약으로 '가짜 데이터' 임을 늘 보인다.
    계정이 없을 때는 같은 알약이 '계정 없이 체험하기' 단추가 된다. */
@@ -12514,3 +12432,300 @@ html:has(.lock-screen[open]) { overflow: hidden; }
 }
 .read-auth-code .button .icon { width: 14px; height: 14px; margin-right: 4px; }
 .read-auth-code .button.copied { filter: brightness(.92); }
+
+/* ===== 나의 정보 (student_portal.py) =====
+   카드 격자: 넓은 창은 세 줄, 좁으면 두 줄·한 줄로 저절로. 지난 성적·Claude 안내는 한 줄 전체(.wide) */
+.myinfo-hero {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.myinfo-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.myinfo-step {
+  font-size: 12.5px;
+  color: var(--text-soft);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 11px;
+}
+.myinfo-step.error {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: transparent;
+}
+.myinfo-connect {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+}
+.myinfo-connect h2 {
+  margin: 0 0 4px;
+  font-family: var(--font-serif);
+  font-size: 17.5px;
+  font-weight: 600;
+}
+.myinfo-connect p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-soft);
+  max-width: 70ch;
+}
+.myinfo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.myinfo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.myinfo-card.wide {
+  grid-column: 1 / -1;
+}
+.myinfo-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.myinfo-card-head h2 {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 16.5px;
+  font-weight: 600;
+}
+.myinfo-count {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+.myinfo-note {
+  font-size: 12px;
+  color: var(--text-faint);
+  text-align: right;
+}
+/* 포털의 원래 화면으로 가는 링크. 카드 높이가 달라도 맨 아래에 */
+.myinfo-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: auto;
+  font-size: 12.5px;
+}
+.myinfo-links a {
+  padding: 3px 0;
+  color: var(--accent-strong);
+  text-decoration: none;
+}
+.myinfo-links a:hover { text-decoration: underline; }
+.myinfo-none {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-faint);
+}
+.myinfo-soft {
+  color: var(--text-faint);
+  font-weight: 400;
+}
+.myinfo-kv {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: 7px 12px;
+  margin: 0;
+  font-size: 13.5px;
+}
+.myinfo-kv dt {
+  color: var(--text-faint);
+}
+.myinfo-kv dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.myinfo-gpa {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.myinfo-gpa > div b {
+  font-family: var(--font-serif);
+  font-size: 38px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--accent-strong);
+}
+.myinfo-gpa > div span {
+  margin-left: 4px;
+  color: var(--text-faint);
+  font-size: 14px;
+}
+.myinfo-gpa dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 10px;
+  margin: 0;
+  font-size: 13px;
+}
+.myinfo-gpa dt {
+  color: var(--text-faint);
+}
+.myinfo-gpa dd {
+  margin: 0;
+}
+.myinfo-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.myinfo-chip {
+  font-size: 12px;
+  color: var(--text-soft);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+.myinfo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.myinfo-table th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--text-faint);
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+}
+.myinfo-table td {
+  padding: 6px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.myinfo-table tr:last-child td {
+  border-bottom: 0;
+}
+.myinfo-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+.myinfo-flag {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+}
+.myinfo-flag.on {
+  color: var(--green);
+  background: var(--green-soft);
+}
+.myinfo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.myinfo-list li {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13.5px;
+}
+.myinfo-list li:last-child {
+  border-bottom: 0;
+}
+.myinfo-list.dated li {
+  grid-template-columns: 64px 1fr;
+}
+.myinfo-list li.past {
+  opacity: 0.55;
+}
+.myinfo-row-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.myinfo-row-main b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.myinfo-row-main .myinfo-soft {
+  font-size: 12px;
+}
+.myinfo-row-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.myinfo-row-side .myinfo-soft {
+  font-size: 11.5px;
+}
+.myinfo-row-sub {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  color: var(--text-soft);
+}
+.myinfo-list.dated .myinfo-row-sub {
+  grid-column: 2;
+}
+.myinfo-date {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  padding-top: 1px;
+}
+.myinfo-term {
+  border-top: 1px solid var(--border);
+  padding: 8px 0;
+}
+.myinfo-term:first-of-type {
+  border-top: 0;
+}
+.myinfo-term summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+  padding: 2px 0 6px;
+}
+.myinfo-claude {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--surface-soft);
+  box-shadow: none;
+}
+.myinfo-claude p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-soft);
+}
+@media (max-width: 760px) {
+  .myinfo-connect,
+  .myinfo-claude {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .myinfo-grid {
+    grid-template-columns: 1fr;
+  }
+}

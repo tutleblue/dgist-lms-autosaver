@@ -68,7 +68,7 @@ SWEEP_POST = (
     "/api/refresh-deadlines", "/api/refresh-emails", "/api/restore-email", "/api/run", "/api/samsung-notes/organize",
     "/api/samsung-notes/send", "/api/save-local", "/api/selection", "/api/send-email", "/api/shelves/save", "/api/stop",
     "/api/storage/cleanup", "/api/storage/trash-browser", "/api/timetable/bulk", "/api/timetable/delete",
-    "/api/timetable/import-image", "/api/timetable/import-link", "/api/timetable/save", "/api/tutorial/done",
+    "/api/timetable/import-image", "/api/timetable/import-link", "/api/timetable/portal", "/api/timetable/save", "/api/tutorial/done",
     "/api/tutorial/view", "/api/ui-prefs", "/api/update/apply", "/api/update/open-download", "/api/verify",
     "/api/whats-new/seen",
 )

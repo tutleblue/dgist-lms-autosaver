@@ -688,22 +688,40 @@ const VIEW_REFRESH = {
   files: { label: "자료 새로고침", hint: "LMS 강의자료를 다시 받아 Drive에 정리합니다." },
   emails: { label: "메일 새로고침", hint: "학교 메일함을 다시 가져옵니다." },
   compose: { label: "메일 새로고침", hint: "학교 메일함을 다시 가져옵니다." },
-  storage: { label: "창고 새로고침", hint: "저장된 자료 목록을 다시 셉니다." },
+  myinfo: { label: "정보 새로고침", hint: "학생포털에서 내 정보를 다시 가져옵니다." },
   settings: { label: "상태 새로고침", hint: "연결 상태를 다시 확인합니다." },
+};
+
+/* 창고는 탭마다 자료가 온 곳이 다르다. 예전에는 화면에 없는 자료 목록(/api/shelves)만 다시 읽어, 눌러도 바뀌는 것이 없었다.
+   FGLP 지도는 앱에 든 자료라 새로 받을 것이 없어 단추를 숨긴다. */
+const STORAGE_REFRESH = {
+  meal: { label: "행사 새로고침", hint: "학교 메일을 다시 가져와 밥 주는 행사를 찾습니다." },
+  shuttle: { label: "셔틀 새로고침", hint: "학교 홈페이지에서 셔틀 시간표를 다시 받습니다." },
 };
 
 function updateRefreshButton(view) {
   const button = $("#refreshAllButton");
   if (!button) return;
   // 메일함에는 '3분 전 업데이트' 가 붙은 제 새로고침이 있다. 같은 일을 하는 버튼을 둘 두지 않는다.
-  button.hidden = view === "emails" || view === "compose";
-  const spec = VIEW_REFRESH[view] || VIEW_REFRESH.dashboard;
+  button.hidden = view === "emails" || view === "compose" || (view === "storage" && state.storageTab === "fglp");
+  const spec = (view === "storage" && STORAGE_REFRESH[state.storageTab]) || VIEW_REFRESH[view] || VIEW_REFRESH.dashboard;
   const icon = button.querySelector(".icon");
   button.textContent = "";
   if (icon) button.appendChild(icon);
   button.appendChild(document.createTextNode(spec.label));
-  button.title = spec.hint;
+  button.dataset.refreshHint = spec.hint;
   renderLastSync();
+  paintRefreshTitle();
+}
+
+/* 좁은 창에서는 동기화 시각 글을 숨기므로, 같은 글을 단추 풍선 도움말에도 적는다.
+   예전에는 처음 뜬 화면의 설명을 계속 붙여, 어느 화면에서나 '마감·일정과 메일을 함께…' 로 보였다 */
+function paintRefreshTitle() {
+  const button = $("#refreshAllButton");
+  if (!button) return;
+  const last = $("#lastSync");
+  const when = last && !last.hidden ? last.textContent.trim() : "";
+  button.title = [when, button.dataset.refreshHint || ""].filter(Boolean).join("\n");
 }
 
 /* ===== 마지막 동기화 시각 =====
@@ -714,7 +732,6 @@ const VIEW_SYNC_KINDS = {
   deadlines: ["deadlines"],
   calendar: ["deadlines"],
   files: ["sync"],
-  storage: ["sync"],
   emails: ["emails"],
   compose: ["emails"],
   settings: ["sync", "deadlines", "emails"],
@@ -757,7 +774,15 @@ function agoText(iso) {
 function renderLastSync() {
   const node = $("#lastSync");
   if (!node) return;
-  const kinds = VIEW_SYNC_KINDS[state.view] || [];
+  const tab = state.view === "storage" ? state.storageTab : "";
+  if (tab === "shuttle" && state.shuttleMeta?.fetchedAt) {
+    const text = `마지막 확인 · 셔틀 ${agoText(state.shuttleMeta.fetchedAt)}`;
+    if (node.textContent !== text) node.textContent = text;
+    node.title = "";
+    node.hidden = false;
+    return;
+  }
+  const kinds = tab === "meal" ? ["emails"] : VIEW_SYNC_KINDS[state.view] || [];
   const stamps = state.health?.lastSuccess || {};
   if (!kinds.length) {
     node.hidden = true;
@@ -804,7 +829,19 @@ async function runViewRefresh(view) {
       await waitForTask();
       break;
     case "storage":
-      await loadShelves(true);
+      if (state.storageTab === "fglp") return;
+      if (state.storageTab === "shuttle") {
+        await loadShuttle(true);
+        return; // 시간표만 새로 받았다. 다른 자료까지 다시 읽지 않는다
+      }
+      // 밥 주는 행사는 메일에서 고른다. 메일이 새로 오면 refreshAll 뒤에 목록도 다시 만든다 (renderMealEvents)
+      await startRun("/api/refresh-emails", "메일 가져오는 중");
+      await waitForTask(180000, "mail");
+      break;
+    case "myinfo":
+      // 포털 세션이 살아 있으면 다시 가져오고, 아니면 연결 칸을 보여 준다 (로그인 창은 연결 단추로만 연다)
+      if (state.myInfo?.connected) await myInfoAction("/api/my-info/refresh", "");
+      else await loadMyInfo();
       break;
     default:
       // 메일은 따로 돌 수 있으니 함께 시작하고 둘 다 기다린다
@@ -1003,6 +1040,9 @@ const EVENT_KIND = {
   school: ["학교 행사", "blue"],
   academic: ["학사일정", "amber"],
   mine: ["내 일정", "green"],
+  exam: ["시험", "ink"],
+  class: ["휴강·보강", "teal"],
+  reserve: ["예약", "teal"],
   lms: ["LMS", "coral"],
 };
 const EVENT_DAYS_AHEAD = 7; // 대시보드 요약줄의 마감 기간(7일)과 맞춘다
@@ -1529,15 +1569,20 @@ function sizeMailFrame(frame) {
 /* 본문 받아오기.
    목록 응답에는 본문이 빠져 있다(그것까지 실으면 980KB 를 12초마다 주고받는다).
    메일을 연 순간 그 한 통만 받아 와 객체에 붙여 둔다. 두 번째부터는 바로 뜬다. */
+const MAIL_BODY_KEEP = 40;
 async function ensureMailBody(mail) {
   if (!mail || mail.bodyLoaded) return mail;
 
   // 목록은 12초마다 새로 받아 오면서 메일 객체를 통째로 갈아끼운다.
   // 객체에만 본문을 붙여 두면 그때마다 캐시가 날아가 같은 메일을 계속 다시 받는다.
   // id 로 따로 보관해 두면 목록이 바뀌어도 살아남는다.
-  if (!state.mailBodies) state.mailBodies = {};
-  const cached = state.mailBodies[mail.id];
+  // 2026-12-07 실측: 본문 HTML 이 한 통에 300KB 까지 된다(996통에 31MB). 예전에는 연 본문을 끝없이 쌓아
+  // 켜 둘수록 화면 메모리가 늘었다. 최근에 연 MAIL_BODY_KEEP 통만 들고, 오래된 것부터 버린다(다시 열면 다시 받는다).
+  if (!(state.mailBodies instanceof Map)) state.mailBodies = new Map();
+  const cached = state.mailBodies.get(mail.id);
   if (cached) {
+    state.mailBodies.delete(mail.id); // 맨 뒤(가장 최근)로 옮긴다
+    state.mailBodies.set(mail.id, cached);
     mail.body = cached.body;
     mail.bodyHtml = cached.bodyHtml;
     mail.bodyLoaded = true;
@@ -1554,7 +1599,8 @@ async function ensureMailBody(mail) {
     mail.bodyHtml = mail.bodyHtml || "";
   }
   mail.bodyLoaded = true;
-  state.mailBodies[mail.id] = { body: mail.body, bodyHtml: mail.bodyHtml };
+  state.mailBodies.set(mail.id, { body: mail.body, bodyHtml: mail.bodyHtml });
+  while (state.mailBodies.size > MAIL_BODY_KEEP) state.mailBodies.delete(state.mailBodies.keys().next().value);
   return mail;
 }
 
@@ -1731,13 +1777,73 @@ async function setEmailRead(mail, seen, { silent = false } = {}) {
   }
 }
 
+/** 여러 통을 한 번에 지운다. 목록에서는 곧바로 빼고, 서버에는 메일함마다 요청 한 번.
+    휴지통으로 옮기는 것은 되살릴 수 있으니 묻지 않는다(휴지통 안에서 지울 때만 한 번 묻는다).
+    예전에는 한 통씩 차례로 기다려, 앞 통이 띄운 메일 가져오기에 막혀 통마다 2초쯤 걸렸다. */
+async function deleteEmails(mails) {
+  const list = (mails || []).filter((m) => m && !m.pendingTrash && m.uid !== null && m.uid !== undefined);
+  const skipped = (mails || []).length - list.length;
+  if (!list.length) {
+    if (skipped) showToast("방금 휴지통으로 옮긴 메일이에요. 메일을 다시 받은 뒤(잠시 뒤) 해 주세요.");
+    return 0;
+  }
+  if (list.length === 1 && !skipped) return (await deleteEmail(list[0])) ? 1 : 0;
+  const fromTrash = list.filter((m) => m.folder === "trash");
+  if (fromTrash.length) {
+    const ok = await uiConfirm(
+      tr("휴지통에 있는 {0}통은 지우면 되살릴 수 없어요.").replace("{0}", fromTrash.length),
+      { title: "영구 삭제", danger: true, ok: "영구 삭제" },
+    );
+    if (!ok) return 0;
+  }
+  const ids = new Set(list.map((m) => m.id));
+  state.emails.emails = state.emails.emails.filter((m) => !ids.has(m.id));
+  state.mailSelected = new Set();
+  renderEmails();
+
+  const groups = new Map();
+  list.forEach((m) => {
+    if (!groups.has(m.folder)) groups.set(m.folder, []);
+    groups.get(m.folder).push(m);
+  });
+  let done = 0;
+  const failed = [];
+  await Promise.all([...groups].map(async ([folder, group]) => {
+    const inTrash = folder === "trash";
+    try {
+      const res = await api("/api/delete-email", {
+        method: "POST",
+        body: JSON.stringify({ uids: group.map((m) => m.uid), folder, permanent: inTrash }),
+      });
+      if (!res.ok) throw new Error(res.message || "지우지 못했습니다.");
+      done += group.length;
+      if (!inTrash) {
+        state.emails.emails = [
+          ...state.emails.emails,
+          ...group.map((m) => ({ ...m, folder: "trash", id: `trash:pending-${m.folder}-${m.uid}`, uid: null, pendingTrash: true })),
+        ];
+      }
+    } catch (error) {
+      failed.push(...group);
+    }
+  }));
+  if (failed.length) state.emails.emails = [...state.emails.emails, ...failed];
+  renderEmails();
+  showToast(
+    failed.length
+      ? tr("{0}통은 지우지 못했어요.").replace("{0}", failed.length)
+      : tr("{0}통을 지웠어요.").replace("{0}", done),
+  );
+  return done;
+}
+
 async function deleteEmail(mail) {
   /* 받은 편지함에서 지우면 휴지통으로 간다 (되돌릴 수 있다).
      휴지통에서 지우면 영영 사라지므로 반드시 한 번 더 묻는다. */
   if (mail.pendingTrash) {
     // 막 휴지통으로 옮긴 메일은 서버 휴지통 안 번호를 아직 모른다(이 서버는 옮긴 번호를 알려 주지 않음).
     showToast("방금 휴지통으로 옮긴 메일이에요. 메일을 다시 받은 뒤(잠시 뒤) 해 주세요.");
-    return;
+    return false;
   }
   const inTrash = mail.folder === "trash";
   if (inTrash) {
@@ -1745,7 +1851,7 @@ async function deleteEmail(mail) {
       `'${shortText(mail.subject || "(제목 없음)", 40)}'\n\n휴지통에서 지우면 되살릴 수 없어요.`,
       { title: "영구 삭제", danger: true, ok: "영구 삭제" },
     );
-    if (!ok) return;
+    if (!ok) return false;
   }
 
   const before = state.emails.emails;
@@ -1761,7 +1867,7 @@ async function deleteEmail(mail) {
       state.emails.emails = before;
       renderEmails();
       showToast(res.message || "지우지 못했습니다.");
-      return;
+      return false;
     }
     showToast(res.message || (inTrash ? "완전히 지웠습니다." : "휴지통으로 옮겼습니다."));
     if (!inTrash) {
@@ -1773,10 +1879,12 @@ async function deleteEmail(mail) {
       ];
       renderEmails();
     }
+    return true;
   } catch (error) {
     state.emails.emails = before;
     renderEmails();
     showToast(error.message);
+    return false;
   }
 }
 
@@ -4170,6 +4278,9 @@ function extractCourseLabelJs(value) {
   return (text.includes("[") ? text.split("[", 1)[0].trim() : text) || "기타";
 }
 
+/* 같은 과목이 여러 번(분반 변경·재수강) 있으면 지금 듣는 쪽을 따른다 */
+const ENROLL_RANK = { now: 3, past: 2, dropped: 1 };
+
 function courseSummaries() {
   const map = new Map();
   // 수강 중인 과목을 먼저 전부 깔아 둔다.
@@ -4181,8 +4292,13 @@ function courseSummaries() {
       map.set(label, {
         label, korean: c.name.includes("(") ? c.name.split("(", 1)[0].trim() : "",
         files: 0, deadlines: 0, next: null,
-        levelLabel: "", termLabel: "", syllabus: null,
+        levelLabel: "", termLabel: "", syllabus: null, enroll: "", credit: 0,
       });
+    }
+    const entry = map.get(label);
+    if ((ENROLL_RANK[c.enroll] || 0) > (ENROLL_RANK[entry.enroll] || 0)) {
+      entry.enroll = c.enroll;
+      entry.credit = Number(c.credit) || 0;
     }
   });
   const ensure = (label) => {
@@ -4190,7 +4306,7 @@ function courseSummaries() {
       map.set(label, {
         label, korean: "", files: 0, deadlines: 0, next: null,
         // 몇 학년 무슨 학기 과정인지, 그리고 강의계획서
-        levelLabel: "", termLabel: "", syllabus: null,
+        levelLabel: "", termLabel: "", syllabus: null, enroll: "", credit: 0,
       });
     }
     return map.get(label);
@@ -4253,6 +4369,32 @@ function syllabusLink(course) {
     </button>`;
 }
 
+/* 강의 카드를 이번 학기·지난 학기·수강 목록에 없는 과목으로 나눈다 (web_ui.course_state_view 의 enroll).
+   LMS 는 지난 학기 과목과 수강신청을 바꾸기 전 과목까지 모두 돌려줘서, 예전에는 지금 듣는 7과목이 21장 사이에 섞여 있었다.
+   이번 학기 과목을 모르면(첫 동기화 전) 나누지 않는다. */
+function courseGroups(courses) {
+  if (!courses.some((c) => c.enroll === "now")) return [{ key: "all", courses }];
+  return [
+    { key: "now", title: "이번 학기", courses: courses.filter((c) => c.enroll === "now") },
+    { key: "past", title: "지난 학기", courses: courses.filter((c) => c.enroll === "past" || !c.enroll) },
+    { key: "dropped", title: "수강 목록에 없는 과목", courses: courses.filter((c) => c.enroll === "dropped") },
+  ].filter((g) => g.courses.length);
+}
+
+function courseGroupHead(group) {
+  if (!group.title) return "";
+  const credits = group.key === "now" ? group.courses.reduce((n, c) => n + (c.credit || 0), 0) : 0;
+  const notes = [];
+  if (group.key === "dropped") notes.push("학생포털 수강 목록에 없지만 LMS에 남아 있어요.");
+  const only = group.key === "now" ? state.courseState?.portalOnly || [] : [];
+  if (only.length) notes.push(`아직 LMS에 열리지 않은 과목: ${only.map((c) => c.title).join(", ")}`);
+  return `<div class="course-group">
+    <h2>${group.title}</h2>
+    <span>${group.courses.length}과목</span>${credits ? `<span>${credits}학점</span>` : ""}
+    ${notes.map((n) => `<p>${escapeHtml(tr(n))}</p>`).join("")}
+  </div>`;
+}
+
 function renderCourses() {
   if (state.courseAnn === null) loadCourseAnn();
   else renderCourseAnn();
@@ -4291,8 +4433,7 @@ function renderCourses() {
   }
 
   empty.hidden = summaries.length > 0;
-  grid.innerHTML = summaries
-    .map((course) => {
+  const card = (course) => {
       const enabled = state.selection.courses[course.label] !== false;
       const removeBtn = state.courseEditMode
         ? `<button type="button" class="course-remove" data-remove="${escapeHtml(course.label)}" aria-label="과목 숨기기" title="목록에서 숨기기">${iconHtml("eyeOff")}</button>`
@@ -4326,7 +4467,9 @@ function renderCourses() {
           ${syllabusLink(course)}
         </article>
       `;
-    })
+  };
+  grid.innerHTML = courseGroups(summaries)
+    .map((group) => courseGroupHead(group) + group.courses.map(card).join(""))
     .join("");
 
   // 강의계획서 바로 열기
@@ -4410,16 +4553,17 @@ function renderStatus() {
   const deadlineInfo = status.deadlines || {};
 
   $("#metricFiles").textContent = status.counts.files;
-  $("#metricCourses").textContent = status.counts.courses;
+  // 지난 학기·변경 전 과목까지 세지 않게, 이번 학기를 알면 지금 듣는 과목 수
+  const nowCourses = courseSummaries().filter((c) => c.enroll === "now").length;
+  $("#metricCourses").textContent = nowCourses || status.counts.courses;
 
   $("#metricFilesNote").textContent = status.counts.files ? "관리 중인 파일" : "자료 없음";
   $("#metricCoursesNote").textContent = status.counts.missing
     ? `누락 ${status.counts.missing}건 포함`
-    : "분류된 과목";
+    : nowCourses ? "이번 학기" : "분류된 과목";
 
 
   $("#metricDeadlines").textContent = deadlineInfo.upcoming7d ?? 0;
-  fillMetricInline("deadlines");
   $("#metricDeadlinesNote").textContent = deadlineInfo.overdueUnsubmitted
     ? `지난 미제출 ${deadlineInfo.overdueUnsubmitted}건`
     : "7일 이내 미제출";
@@ -5445,15 +5589,17 @@ function renderTask(task) {
 const sig = (...parts) => parts.join("|");
 const listSig = (arr) => (Array.isArray(arr) ? `${arr.length}:${arr[arr.length - 1]?.id || ""}` : "0");
 
+const courseStateSig = (s) => (s.courseState?.current || []).map((c) => `${c.id}${c.enroll || ""}`).join(",");
+
 const RENDER_PARTS = [
   { key: "status", render: renderStatus,
     of: (s) => sig(s.status?.lastRun, s.status?.running, listSig(s.status?.courses), s.status?.driveResult?.at,
-      s.status?.googleOAuth?.driveGranted) },
+      s.status?.googleOAuth?.driveGranted, courseStateSig(s)) },
   { key: "upcoming", views: ["dashboard"], render: renderUpcoming,
     of: (s) => sig(s.deadlines?.updatedAt, (s.deadlines?.items || []).length, (s.selection?.hiddenDeadlines || []).length) },
   { key: "events", views: ["dashboard"], render: renderEvents,
     of: (s) => sig(s.emails?.updatedAt, (s.myEvents || []).length, s.deadlines?.updatedAt, (s.academic || []).length,
-      (s.schoolEvents || []).length, s.academicUnderOnly, new Date().toDateString()) },
+      (s.schoolEvents || []).length, s.academicUnderOnly, s.myInfo?.info?.updatedAt, new Date().toDateString()) },
   { key: "deadlineFilters", views: ["deadlines"], render: renderDeadlineFilters,
     of: (s) => sig(s.deadlines?.updatedAt, (s.deadlines?.items || []).length) },
   { key: "deadlines", views: ["deadlines"], render: renderDeadlines,
@@ -5467,11 +5613,11 @@ const RENDER_PARTS = [
   { key: "replyNudge", views: ["dashboard"], render: maybeReplyNudge, of: (s) => replySig(s) },
   { key: "calendar", views: ["calendar"], render: renderCalendar,
     of: (s) => sig(s.deadlines?.updatedAt, (s.deadlines?.items || []).length, (s.myEvents || []).length, (s.academic || []).length, (s.schoolEvents || []).length,
-      s.academicUnderOnly, s.calMonth, s.showHolidays, s.emails?.updatedAt,
+      s.academicUnderOnly, s.calMonth, s.showHolidays, s.emails?.updatedAt, s.myInfo?.info?.updatedAt,
       (s.emails?.emails || []).filter((m) => m.calendar).length) },
   { key: "courses", views: ["courses"], render: renderCourses,
     of: (s) => sig(listSig(s.status?.courses), JSON.stringify(s.selection?.courses || {}).length,
-      (s.files || []).length, s.courseEditMode) },
+      (s.files || []).length, s.courseEditMode, courseStateSig(s)) },
   { key: "courseFilter", views: ["files"], render: renderCourseFilter,
     of: (s) => sig((s.files || []).length) },
   { key: "files", views: ["files"], render: renderFiles,
@@ -5483,10 +5629,13 @@ const RENDER_PARTS = [
   { key: "shuttle", views: ["storage"], render: renderShuttle,
     of: (s) => sig((s.shuttle || []).length, s.shuttleGroup) },
   { key: "fglp", views: ["storage"], render: renderFglp, of: () => "1" },
+  { key: "myinfo", views: ["myinfo"], render: renderMyInfo,
+    of: (s) => sig(s.myInfo?.info?.updatedAt, s.myInfo?.job?.running, s.myInfo?.job?.step, s.myInfo?.job?.error,
+      s.myInfo?.connected, s.myInfo?.hasSession, Boolean(s.myInfo)) },
   { key: "meals", views: ["storage"], render: renderMealEvents,
     of: (s) => sig(s.emails?.updatedAt, (s.mealEvents || []).length, new Date().toDateString()) },
   { key: "timetable", views: ["dashboard"], render: renderTimetable,
-    of: (s) => sig(listSig(s.timetable), s.ttShowSat) },
+    of: (s) => sig(listSig(s.timetable), s.ttShowSat, s.portalDiff?.sig) },
   { key: "demo", render: renderDemoPill,
     of: (s) => sig(s.status?.demo?.available, s.status?.requiredConfig?.lms) },
 ];
@@ -5652,9 +5801,57 @@ function seminarInfoHtml(s) {
   return `<span class="sem-info">${row("연사", s.speaker)}${row("발표", s.title)}</span>`;
 }
 
-function calendarItems() {
-  // 과제 마감 + 메일 이벤트(eventDate) 합치기
+/* ===== 나의 정보(학생포털)의 날짜 있는 기록 → 일정 =====
+   내 과목의 시험 시각·장소가 '나의 정보' 카드에만 있고 캘린더에는 '기말고사기간' 막대뿐이었다(2026-12-15).
+   모아 둔 my_info.json 을 화면에서 펼치기만 하고 my_events.json 에 베끼지 않는다 — 포털에서 바뀌면 그대로 따라온다. */
+// '11A(19:00)~12B(21:00)' → ["19:00", "21:00"]. 괄호 안이 시작·끝 시각이다 (교시 글자는 읽지 않는다)
+function portalTimes(period) {
+  return [...String(period || "").matchAll(/\((\d{1,2}:\d{2})\)/g)].map((m) => m[1].padStart(5, "0"));
+}
+// 'E1 (대학본부) 101 (컨벤션홀)' 은 그대로, 'E7 233 (일반강의실(대)-1)' 처럼 방 종류만 적힌 꼬리는 뗀다
+const portalRoom = (room) => String(room || "").replace(/\s*\(일반강의실.*$/, "").trim();
+const monthDay = (day) => String(day).slice(5).split("-").map(Number).join("/"); // '2026-10-02' → '10/2'
+// 작성만 하고 안 낸 예약과 취소·반려된 예약은 일정이 아니다
+const RESERVE_SKIP = /작성|취소|반려|거절|불가/;
+
+function portalItems() {
+  const info = state.myInfo?.info || {};
   const items = [];
+  const push = (day, times, item) => {
+    if (!day) return;
+    const date = new Date(`${day}T${times[0] || "00:00"}`);
+    if (Number.isNaN(date.getTime())) return;
+    const end = times[1] ? new Date(`${day}T${times[1]}`) : null;
+    const span = times[1] ? `${times[0]}~${times[1]}` : "";
+    items.push({ ...item, date, end, allDay: !times[0], sub: [span, ...item.sub].filter(Boolean).join(" · ") });
+  };
+  (info.exams || []).forEach((e) =>
+    push(e.date, portalTimes(e.period), {
+      title: `${e.title || e.code || ""} ${e.kind || "시험"}`.trim(), kind: "exam", sub: [portalRoom(e.room)],
+    }));
+  (info.makeups || []).forEach((m) => {
+    const name = m.title || m.code || "";
+    push(m.cancelledOn, portalTimes(m.cancelledPeriod), {
+      title: `휴강 ${name}`, kind: "class", sub: [m.makeupOn ? `보강 ${monthDay(m.makeupOn)}` : ""],
+    });
+    push(m.makeupOn, portalTimes(m.makeupPeriod), {
+      title: `보강 ${name}`, kind: "class", sub: [m.cancelledOn ? `휴강 ${monthDay(m.cancelledOn)}` : "", m.note],
+    });
+  });
+  (info.reservations || []).forEach((r) => {
+    const status = String(r.status || "");
+    if (RESERVE_SKIP.test(status)) return;
+    push(r.date, r.start ? [r.start, r.end].filter(Boolean) : [], {
+      title: r.facility || r.title || "설비 예약", kind: "reserve",
+      sub: [r.facility && r.title !== r.facility ? r.title : "", status === "승인" ? "" : status],
+    });
+  });
+  return items;
+}
+
+function calendarItems() {
+  // 과제 마감 + 메일 이벤트(eventDate) 합치기. 칸에는 앞의 셋만 보이므로 시험이 든 포털 일정을 맨 앞에 둔다
+  const items = portalItems();
   (state.deadlines.items || []).forEach((d) => {
     const due = parseDue(d);
     if (!due) return;
@@ -5782,6 +5979,11 @@ function renderCalendar() {
   $("#calendarTitle").textContent = `${y}년 ${m + 1}월`;
 
   const items = calendarItems();
+  // 포털을 연결한 사람에게만 시험·휴보강·예약 색을 알려 준다
+  const portalKinds = new Set(items.map((it) => it.kind));
+  document.querySelectorAll("[data-legend-kinds]").forEach((el) => {
+    el.hidden = !el.dataset.legendKinds.split(" ").some((k) => portalKinds.has(k));
+  });
   const byDay = {};
   items.forEach((it) => {
     if (it.date.getFullYear() === y && it.date.getMonth() === m) {
@@ -6234,7 +6436,8 @@ function openDayDetail(day) {
     )
     .sort((a, b) => a.date - b.date);
 
-  const KIND_LABEL = { deadline: "과제 마감", done: "제출 완료", event: "세미나", school: "학교 행사", mine: "내 일정" };
+  const KIND_LABEL = { deadline: "과제 마감", done: "제출 완료", event: "세미나", school: "학교 행사", mine: "내 일정",
+    exam: "시험", class: "휴강·보강", reserve: "예약" };
   $("#dayDetailTitle").textContent = `${m + 1}월 ${day}일 (${["일", "월", "화", "수", "목", "금", "토"][new Date(y, m, day).getDay()]})`;
   $("#dayDetailCount").textContent = items.length ? `${items.length}건` : "일정 없음";
 
@@ -6449,8 +6652,12 @@ async function refreshAll() {
     setCourseStaff(courseStaff?.courses || {}, courseStaff?.past || {}, courseStaff?.people || {});
     // 학사일정은 하루 한 번만 받아오면 되므로 첫 로드 때만 요청한다
     loadAcademic();
+    // 나의 정보의 시험·휴보강·예약이 캘린더·D-day 에 쓰인다. 서버가 뒤에서 6시간마다 다시 모으므로 여기서도 다시 읽는다
+    // (모아 둔 파일만 읽는다 — 포털에 묻지 않는다)
+    if (!state.myInfo?.job?.running) loadMyInfo();
     state.timetable = timetable.entries || [];
     state.timetableAuto = timetable.lmsAuto || null;
+    setPortalDiff(timetable.portalDiff);
     loadShelves();
     if (state.samsungNotes === undefined) loadSamsungNotes();
     state.status = status;
@@ -7177,7 +7384,10 @@ function bindEvents() {
       return;
     }
     if (kind === "delete") {
-      if (!(await uiConfirm(`고른 메일 ${mails.length}통을 지울까요?`, { title: "메일 지우기", danger: true, ok: "지우기" }))) return;
+      // 한 번에 지운다. 휴지통으로 가는 것은 되살릴 수 있으니 묻지 않는다 (휴지통 안의 것만 deleteEmails 가 묻는다)
+      await deleteEmails(mails);
+      syncMailSelection();
+      return;
     }
     // 이미 있는 한 통짜리 처리를 그대로 쓴다 (엔드포인트를 새로 만들지 않는다)
     try {
@@ -7257,9 +7467,10 @@ function bindEvents() {
   });
   $("#readDeleteButton").addEventListener("click", async () => {
     const mail = state.replyContext;
-    if (mail && (await uiConfirm("이 메일을 지울까요?", { title: "메일 지우기", danger: true, ok: "지우기" }))) {
-      deleteEmail(mail);
+    // 휴지통으로 가는 것은 되살릴 수 있으니 묻지 않는다. 휴지통 안에서 지울 때는 deleteEmail 이 한 번 묻는다
+    if (mail) {
       showMailPane("list");
+      deleteEmail(mail);
     }
   });
 
@@ -8120,7 +8331,6 @@ function paintThemeCard(choice) {
     installIcons(card);
   }
   if (name) name.textContent = meta.label;
-  renderThemeOptions(choice);
   const flip = $("#themeFlip");
   if (flip) {
     flip.title =
@@ -8137,31 +8347,10 @@ function followSystemTheme() {
   if (systemDark.matches === lastSystemDark) return;
   lastSystemDark = systemDark.matches;
   if (state.themeChoice === "auto") applyTheme("auto", { save: false });
-  else renderThemeOptions();
 }
 systemDark.addEventListener?.("change", followSystemTheme);
 window.addEventListener("focus", followSystemTheme);
 window.setInterval(followSystemTheme, 3000);
-
-/** 설정 › 화면의 테마 단추들. 누르면 바로 바뀐다 (설정 저장 단추와 상관없이 ui-prefs 로 저장) */
-function renderThemeOptions(choice = currentTheme()) {
-  const box = $("#themeOptions");
-  if (!box) return;
-  const sig = `${choice}|${systemDark.matches}`;
-  if (box.dataset.sig === sig) return;
-  box.dataset.sig = sig;
-  const dark = systemDark.matches ? "어두운" : "밝은";
-  const note = choice === "auto" ? `윈도우 설정을 따라요 · 지금 ${dark} 화면` : "자동으로 두면 윈도우의 밝은·어두운 모드를 따라가요";
-  box.innerHTML = THEMES.map(
-    (t) => `<button type="button" class="st-theme-opt ${t.key === choice ? "on" : ""}" role="radio" aria-checked="${t.key === choice}" data-theme-choice="${t.key}">
-      <span class="icon" data-icon="${t.icon}"></span><span>${escapeHtml(t.label)}</span></button>`,
-  ).join("") + `<p class="st-theme-note">${escapeHtml(note)}</p>`;
-  installIcons(box);
-}
-$("#themeOptions")?.addEventListener("click", (event) => {
-  const b = event.target.closest("[data-theme-choice]");
-  if (b) applyTheme(b.dataset.themeChoice);
-});
 
 /** 카드를 반 바퀴 돌리고, 뒤집힌 순간에 내용을 갈아 끼운다 */
 function flipTheme(next) {
@@ -8218,11 +8407,7 @@ const SCHOOL_LINKS = [
 
   // --- 학사 (포탈에서 확인한 실제 주소) ---
   { g: "학사", name: "학사일정", desc: "연간 학사 일정", url: `${DGIST}/prog/schafsSchdul/kor/sub05_01_01/list.do`, icon: "calendar" },
-  { g: "학사", name: "수강과목조회", desc: "이번 학기 수강 내역", url: `${STUD}/ucr/ucrqTlsnInq/index.do`, icon: "book" },
-  { g: "학사", name: "학기 성적조회", desc: "이번 학기 성적", url: `${STUD}/ugd/ugdqMrksInq/index.do`, icon: "layout" },
-  { g: "학사", name: "전체 성적조회", desc: "누적 성적·평점", url: `${STUD}/ugd/ugdqMrksTotInq/index.do`, icon: "layout" },
-  { g: "학사", name: "졸업 시뮬레이션", desc: "졸업 요건 확인", url: `${STUD}/ugt/ugtrSimuHis/index.do`, icon: "sparkle" },
-  { g: "학사", name: "장학금 지급현황", desc: "수혜 내역", url: `${STUD}/uss/ussqScafeeInq/index.do`, icon: "grid" },
+  // 수강·성적·졸업·장학 조회는 '나의 정보' 의 같은 카드에 있다 (PORTAL_LINKS)
   { g: "학사", name: "학적변동 신청", desc: "휴학·복학", url: `${STUD}/usr/usreSchgAplyStud/index.do`, icon: "edit" },
   { g: "학사", name: "개인정보 관리", desc: "주소·연락처", url: `${STUD}/usr/usreShregBodyCorr/index.do`, icon: "settings" },
   { g: "학사", name: "증명서 발급", desc: "재학·성적증명", url: "https://certi.dgist.ac.kr/icerti", icon: "file" },
@@ -8265,6 +8450,37 @@ const SCHOOL_LINKS = [
   { g: "기타", name: "수강통계", desc: "졸업생 수강 통계", url: "https://portal.dgist.ac.kr/sta/staMain/index.do", icon: "layout" },
   { g: "기타", name: "교직원 포탈", desc: "임직원용", url: "https://portal.dgist.ac.kr", icon: "layout" },
 ];
+
+/* 나의 정보 카드(myInfoCard 의 key)마다 포털의 원래 화면. 같은 정보가 대시보드 바로가기와 두 메뉴에 나뉘어 있어
+   카드로 옮겼다(2026-12-15). 포털을 연결하지 않았으면 카드가 없으므로 한 칸에 모아 보여 준다(myInfoLinksCard). */
+const PORTAL_LINKS = {
+  courses: [["수강과목조회", `${STUD}/ucr/ucrqTlsnInq/index.do`]],
+  grades: [
+    ["학기 성적조회", `${STUD}/ugd/ugdqMrksInq/index.do`],
+    ["전체 성적조회", `${STUD}/ugd/ugdqMrksTotInq/index.do`],
+  ],
+  scholarships: [["장학금 지급현황", `${STUD}/uss/ussqScafeeInq/index.do`]],
+  graduation: [["졸업 시뮬레이션", `${STUD}/ugt/ugtrSimuHis/index.do`]],
+};
+
+function portalLinksHtml(links) {
+  if (!links?.length) return "";
+  return `<div class="myinfo-links">${links
+    .map(([name, url]) => `<a href="${escapeHtml(url)}" target="_blank" rel="noreferrer" data-link="${escapeHtml(url)}"
+      title="학생포털에서 열기">${escapeHtml(name)}<span aria-hidden="true"> ↗</span></a>`)
+    .join("")}</div>`;
+}
+
+/* 데스크톱 앱(WebView)에서는 새 창 대신 기본 브라우저로 열어 준다 */
+function openSchoolLink(event) {
+  const link = event.target.closest("[data-link]");
+  if (!link) return;
+  event.preventDefault();
+  const url = link.dataset.link;
+  api("/api/open-url", { method: "POST", body: JSON.stringify({ url }) }).catch(() => {
+    window.open(url, "_blank", "noreferrer");
+  });
+}
 
 function renderQuicklinks() {
   const wrap = $("#quicklinks");
@@ -8329,16 +8545,8 @@ function bindQuicklinks() {
     renderQuicklinks();
   });
 
-  // 데스크톱 앱(WebView)에서는 새 창 대신 기본 브라우저로 열어 준다
-  $("#quicklinks")?.addEventListener("click", (event) => {
-    const link = event.target.closest("[data-link]");
-    if (!link) return;
-    event.preventDefault();
-    const url = link.dataset.link;
-    api("/api/open-url", { method: "POST", body: JSON.stringify({ url }) }).catch(() => {
-      window.open(url, "_blank", "noreferrer");
-    });
-  });
+  $("#quicklinks")?.addEventListener("click", openSchoolLink);
+  $("#myInfoGrid")?.addEventListener("click", openSchoolLink);
 
   try {
     state.showAllLinks = localStorage.getItem("autosaver-links-all") === "1";
@@ -8807,12 +9015,88 @@ function renderTtAutoNote() {
   const drop = dropped
     ? `<span>겹치는 과목 중 자료가 적은 ${dropped}과목은 수강 변경 전 과목으로 보고 뺐어요.</span>`
     : "";
-  note.innerHTML = `<span>LMS 과목 ${(auto.added || []).length}개로 이번 학기 시간표를 채웠어요.</span>${drop}${pick}`
+  note.innerHTML = `<span>수강 과목 ${(auto.added || []).length}개로 이번 학기 시간표를 채웠어요.</span>${drop}${pick}`
     + `<button type="button" class="button compact ghost" id="timetableAutoOk">확인</button>`;
+}
+
+/* ===== 시간표와 포털 수강 목록의 차이 (web_ui.portal_timetable_diff) =====
+   저절로 고치지 않고 다른 곳을 보여 준다. 시간표를 고칠 때마다 달라지므로, 견준 때의 시간표와 다르면 다시 묻는다. */
+const ttEntriesSig = () =>
+  JSON.stringify((state.timetable || []).map((e) => [e.id, e.title, e.day, e.start, e.end, e.room, e.professor, e.courseNo]));
+
+function setPortalDiff(diff) {
+  state.portalDiff = diff || null;
+  state.portalDiffFor = ttEntriesSig();
+}
+
+async function reloadPortalDiff() {
+  const asked = ttEntriesSig();
+  state.portalDiffFor = asked; // 답이 오기 전에 다시 그려도 또 묻지 않게
+  try {
+    const res = await api("/api/timetable");
+    if (ttEntriesSig() !== asked) return;
+    state.portalDiff = res.portalDiff || null;
+    renderTtPortal();
+  } catch {
+    /* 다음 새로고침 때 다시 받는다 */
+  }
+}
+
+/* 서버가 준 '월 14:00~15:30, 수 …' 의 요일만 화면 언어로 */
+const portalWhen = (text) =>
+  I18N.lang === "en" ? String(text).replace(/[월화수목금토](?= \d)/g, (d) => ({ 월: "Mon", 화: "Tue", 수: "Wed", 목: "Thu", 금: "Fri", 토: "Sat" })[d]) : text;
+
+function portalDiffLine(item) {
+  if (item.kind === "add") return `<b>${escapeHtml(item.title)}</b> ${escapeHtml(tr("시간표에 없음"))} → ${escapeHtml(portalWhen(item.to))}`;
+  if (item.kind === "remove") return `<b>${escapeHtml(item.title)}</b> ${escapeHtml(tr("수강 목록에 없어 빼기"))}`;
+  const changes = (item.changes || [])
+    .map((c) => `${escapeHtml(tr(c.field))} ${escapeHtml(portalWhen(c.from))} → ${escapeHtml(portalWhen(c.to))}`)
+    .join(" · ");
+  return `<b>${escapeHtml(item.title)}</b> ${changes}`;
+}
+
+function renderTtPortal() {
+  const box = $("#timetablePortal");
+  if (!box) return;
+  if (state.portalDiffFor !== undefined && state.portalDiffFor !== ttEntriesSig()) reloadPortalDiff();
+  const diff = state.portalDiff;
+  box.hidden = !diff;
+  if (!diff || box.dataset.sig === `${I18N.lang}${diff.sig}`) return;
+  box.dataset.sig = `${I18N.lang}${diff.sig}`;
+  box.innerHTML = `<div class="tt-portal-main">
+      <strong>학생포털 수강 목록과 다른 곳이 ${diff.items.length}개 있어요</strong>
+      <ul>${diff.items.map((item) => `<li>${portalDiffLine(item)}</li>`).join("")}</ul>
+    </div>
+    <div class="tt-portal-actions">
+      <button type="button" class="button compact" data-portal="apply">포털대로 맞추기</button>
+      <button type="button" class="button compact ghost" data-portal="skip">그대로 두기</button>
+    </div>`;
+}
+
+async function answerPortalDiff(button) {
+  const skip = button.dataset.portal === "skip";
+  const before = (state.timetable || []).map((e) => ({ ...e }));
+  button.disabled = true;
+  try {
+    const res = await api("/api/timetable/portal", {
+      method: "POST", body: JSON.stringify({ sig: state.portalDiff?.sig, skip }),
+    });
+    state.timetable = res.entries || before;
+    setPortalDiff(res.portalDiff);
+    renderTimetable();
+    if (!skip && !$("#catalogPanel")?.hidden) loadLmsPlan(); // 열려 있는 옆 창의 '넣음' 표시도 따라가게
+    if (!skip) showToast("시간표를 학생포털 수강 목록에 맞췄어요.");
+  } catch (error) {
+    showToast(humanError(error));
+    reloadPortalDiff();
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderTimetable() {
   renderTtAutoNote();
+  renderTtPortal();
   const grid = $("#timetable");
   if (!grid) return;
   // 과목끼리 같은 색이 있으면 그릴 때마다 정리한다.
@@ -9303,6 +9587,11 @@ function bindTimetable() {
     api("/api/timetable/lms-seen", { method: "POST", body: "{}" }).catch(() => {});
   });
 
+  $("#timetablePortal")?.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-portal]");
+    if (button) answerPortalDiff(button);
+  });
+
   // DGIST 개설과목에서 찾아 넣기
   $("#timetableFromCatalog")?.addEventListener("click", async () => {
     const panel = $("#catalogPanel");
@@ -9491,7 +9780,9 @@ function lmsPlanHtml() {
       const badge = LMS_TT_BADGE[c.state];
       const why = c.state === "overlap"
         ? `${(c.clash || []).join(", ")}와 겹쳐요`
-        : c.state === "dropped"
+        : c.notEnrolled
+          ? "학생포털 수강 목록에 없는 과목이에요"
+          : c.state === "dropped"
           ? `${c.keptBy} 쪽에 자료가 더 많아 지금 듣는 과목으로 봤어요`
           : "";
       return `
@@ -9508,7 +9799,7 @@ function lmsPlanHtml() {
     .join("");
   return `<div class="lms-tt">
     <div class="lms-tt-head">
-      <span>내 LMS 과목</span>
+      <span>${state.lmsPlan.portal ? "내 수강 과목" : "내 LMS 과목"}</span>
       ${fresh > 1 ? `<button type="button" class="button compact ghost" data-lms-all>${fresh}과목 모두 넣기</button>` : ""}
     </div>${rows}<div class="lms-tt-end"></div></div>`;
 }
@@ -9583,8 +9874,10 @@ function peekRows(kind) {
 
   if (kind === "courses") {
     const hidden = state.selection.hidden || [];
-    const rows = courseSummaries()
-      .filter((c) => !hidden.includes(c.label))
+    const all = courseSummaries();
+    const known = all.some((c) => c.enroll === "now");
+    const rows = all
+      .filter((c) => !hidden.includes(c.label) && (!known || c.enroll === "now"))
       .sort((a, b) => b.files - a.files)
       .slice(0, 8)
       .map((c) => ({
@@ -9615,15 +9908,9 @@ function peekRows(kind) {
 }
 
 function showMetricPeek(kind) {
-  if (fillMetricInline(kind)) document.querySelector("#metricsStage")?.classList.add("peek-open");
-}
-
-/** 카드 안 목록을 채운다. 다가오는 마감 카드는 마우스를 올리지 않아도 늘 목록을 보여 준다
-    (예전엔 숫자 하나만 크게 보이고 어떤 마감인지는 올려야 보였다 — 디자인 검토 2026-10-14). */
-function fillMetricInline(kind) {
   const card = document.querySelector(`[data-peek="${kind}"]`);
   const body = card?.querySelector(`[data-inline="${kind}"]`);
-  if (!card || !body) return false;
+  if (!card || !body) return;
   if (body.dataset.filled !== "1") {
     const data = peekRows(kind);
     const rows = data.rows.length
@@ -9650,7 +9937,7 @@ function fillMetricInline(kind) {
       <div class="metric-inline-list">${rows}</div>`;
     body.dataset.filled = "1";
   }
-  return true;
+  document.querySelector("#metricsStage")?.classList.add("peek-open");
 }
 
 function hideMetricPeek() {
@@ -9676,7 +9963,6 @@ function bindMetricPeek() {
 /* 데이터가 바뀌면 카드 안 목록을 다시 만들게 표시 */
 function invalidateMetricPeek() {
   document.querySelectorAll("[data-inline]").forEach((el) => (el.dataset.filled = ""));
-  fillMetricInline("deadlines");
 }
 
 /* ===== 상단 진행 표시 =====
@@ -10898,7 +11184,7 @@ function loadAcademic(force = false) {
   state.academicTriedAt = now;
 
   loadNotices(force);
-  loadShuttle(force);
+  loadShuttle(); // 셔틀은 창고에서 새로 받는다. '일정 새로고침' 이 셔틀까지 받아 알림을 띄우던 것을 뺐다
   loadSchoolEvents(force);
   api(`/api/academic-calendar${force ? "?refresh=1" : ""}`)
     .then((res) => {
@@ -11032,13 +11318,23 @@ function renderShuttle() {
 function loadShuttle(refresh) {
   return api(`/api/shuttle${refresh ? "?refresh=1" : ""}`)
     .then((res) => {
-      if (!res.routes || !res.routes.length) return;
+      if (!res.routes || !res.routes.length) {
+        if (refresh) showToast("셔틀 시간표를 받지 못했어요. 잠시 뒤 다시 눌러 주세요.");
+        return;
+      }
       state.shuttle = res.routes;
       state.shuttleMeta = { fetchedAt: res.fetchedAt || "", stale: Boolean(res.stale), demo: Boolean(res.demo) };
       renderShuttle();
-      if (refresh) showToast(`버스 노선 ${res.routes.length}개를 새로 받았어요.`);
+      renderLastSync();
+      // 학교 홈페이지가 막히면 서버가 지난 시간표를 준다(stale). 그때도 '새로 받았어요' 라고 알렸다
+      if (refresh) {
+        showToast(res.stale
+          ? "새 시간표를 받지 못해 지난 시간표를 보여 드려요."
+          : `버스 노선 ${res.routes.length}개를 새로 받았어요.`);
+      }
     })
     .catch(() => {
+      if (refresh) showToast("셔틀 시간표를 받지 못했어요. 잠시 뒤 다시 눌러 주세요.");
       /* 학교 홈페이지가 응답하지 않아도 앱은 그대로 쓴다 */
     });
 }
@@ -11223,6 +11519,7 @@ function setStorageTab(tab) {
   });
   // 지도는 숨어 있는 동안 크기가 0 이라 보일 때 다시 맞춘다
   if (tab === "fglp") requestAnimationFrame(() => placeWorldImg());
+  if (state.view === "storage") updateRefreshButton("storage");
 }
 
 function bindStorageTabs() {
@@ -11237,6 +11534,328 @@ function bindStorageTabs() {
     /* 기본값 */
   }
   setStorageTab(saved);
+}
+
+/* ===== 나의 정보 (student_portal.py) =====
+   학생포털에서 모은 내 학적·성적·수강·시험·장학·예약을 카드 격자로 보여 준다. 같은 파일을 Claude 연결도 읽는다.
+   연결(로그인 창)·다시 가져오기는 서버 스레드에서 돌고, 화면은 도는 동안만 1.5초마다 상태를 다시 묻는다. */
+const MYINFO_POLL_MS = 1500;
+
+function loadMyInfo() {
+  if (state.myInfoLoading) return state.myInfoLoading;
+  state.myInfoLoading = api("/api/my-info")
+    .then((res) => {
+      const before = state.myInfo?.info?.updatedAt;
+      state.myInfo = res;
+      if (res.info?.updatedAt !== before) {
+        // 포털을 새로 읽었으면 수강 목록이 달라졌을 수 있다 (처음 읽은 때는 refreshAll 이 방금 받았다)
+        if (before) {
+          reloadPortalDiff();
+          api("/api/course-state").then((courses) => { state.courseState = courses; renderAll(); }).catch(() => {});
+        }
+        renderDday();
+        renderAll();
+      }
+    })
+    .catch((error) => {
+      state.myInfo = state.myInfo || { ok: false, info: {}, job: {}, state: {}, loadError: humanError(error) };
+    })
+    .finally(() => {
+      state.myInfoLoading = null;
+      renderMyInfo();
+      window.clearTimeout(state.myInfoTimer);
+      if (state.myInfo?.job?.running) state.myInfoTimer = window.setTimeout(loadMyInfo, MYINFO_POLL_MS);
+    });
+  return state.myInfoLoading;
+}
+
+async function myInfoAction(route, busyText) {
+  try {
+    const res = await api(route, { method: "POST", body: "{}" });
+    state.myInfo = res;
+    if (!res.ok && res.message) showToast(res.message);
+    else if (busyText) showToast(busyText);
+  } catch (error) {
+    showToast(humanError(error));
+  }
+  renderMyInfo();
+  window.clearTimeout(state.myInfoTimer);
+  if (state.myInfo?.job?.running) state.myInfoTimer = window.setTimeout(loadMyInfo, MYINFO_POLL_MS);
+}
+
+function bindMyInfo() {
+  $("#myInfoConnectButton")?.addEventListener("click", () =>
+    myInfoAction("/api/my-info/connect", "로그인 창을 열어요. 창에서 인증을 마쳐 주세요"));
+  $("#myInfoRefresh")?.addEventListener("click", () => myInfoAction("/api/my-info/refresh", ""));
+  $("#myInfoDisconnect")?.addEventListener("click", () => {
+    if (!window.confirm(tr("포털 로그인 상태를 지울까요? 모아 둔 정보는 남아요."))) return;
+    myInfoAction("/api/my-info/disconnect", "포털 연결을 끊었어요");
+  });
+  $("#myInfoGrid")?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-myinfo-claude]")) jumpToSetting("stClaude");
+  });
+}
+
+// 1,234,000 → '1,234,000원'
+const wonText = (n) => `${Math.round(Number(n) || 0).toLocaleString("ko-KR")}원`;
+const creditText = (n) => (n == null ? "" : `${Number(n) % 1 ? Number(n).toFixed(1) : Number(n)}학점`);
+
+function myInfoDay(ymd) {
+  if (!ymd) return "";
+  const d = new Date(`${ymd}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return ymd;
+  return `${d.getMonth() + 1}/${d.getDate()}(${MEAL_WEEKDAYS[d.getDay()]})`;
+}
+
+function myInfoCard(key, title, body, { wide = false, note = "", count = null } = {}) {
+  return `
+    <section class="panel myinfo-card ${wide ? "wide" : ""}" data-myinfo-card="${key}">
+      <header class="myinfo-card-head">
+        <h2>${escapeHtml(title)}${count != null ? ` <span class="myinfo-count">${count}</span>` : ""}</h2>
+        ${note ? `<span class="myinfo-note">${escapeHtml(note)}</span>` : ""}
+      </header>
+      ${body}
+      ${portalLinksHtml(PORTAL_LINKS[key])}
+    </section>`;
+}
+
+// 포털을 연결하기 전에도 조회 화면으로는 갈 수 있게
+const myInfoLinksCard = () =>
+  `<section class="panel myinfo-card wide"><header class="myinfo-card-head"><h2>학생포털에서 직접 보기</h2></header>${
+    portalLinksHtml(Object.values(PORTAL_LINKS).flat())}</section>`;
+
+const myInfoEmpty = (text) => `<p class="myinfo-none">${escapeHtml(text)}</p>`;
+
+function myInfoProfileCard(p) {
+  const rows = [
+    ["이름", [p.name, p.nameEn].filter(Boolean).join(" · ")],
+    ["학번", p.studentNo],
+    ["소속", [p.department, p.degree].filter(Boolean).join(" · ")],
+    ["학년", p.year ? `${p.year}학년${p.semesterInYear ? ` ${p.semesterInYear}학기` : ""}` : ""],
+    ["학적", p.status],
+    ["입학", [p.admittedOn, p.admissionType].filter(Boolean).join(" · ")],
+    ["교육과정", p.curriculumYear ? `${p.curriculumYear}년 적용` : ""],
+    ["학교 메일", p.email],
+  ].filter(([, v]) => v);
+  return myInfoCard("profile", "학적", `<dl class="myinfo-kv">${rows
+    .map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v))}</dd>`)
+    .join("")}</dl>`);
+}
+
+function myInfoGradesCard(g, win) {
+  const s = g?.summary || {};
+  if (!g || s.gpa == null) return myInfoCard("grades", "성적", myInfoEmpty("아직 나온 성적이 없어요."));
+  const areas = Object.entries(s.creditsByArea || {})
+    .map(([k, v]) => `<span class="myinfo-chip">${escapeHtml(k)} <b>${escapeHtml(creditText(v))}</b></span>`)
+    .join("");
+  const terms = (g.terms || [])
+    .map((t) => `<tr><td>${escapeHtml(t.term)}</td><td>${escapeHtml(creditText(t.earnedCredits))}</td>
+      <td class="num">${t.gpa != null ? Number(t.gpa).toFixed(2) : "-"}</td></tr>`)
+    .join("");
+  const today = new Date().toISOString().slice(0, 10);
+  let winNote = "";
+  if (win?.from && win.to >= today) {
+    winNote = win.openNow
+      ? `<p class="myinfo-flag on">지금 ${escapeHtml(win.term || "")} 성적 확인 기간이에요 (${escapeHtml(myInfoDay(win.to))}까지)</p>`
+      : `<p class="myinfo-flag">${escapeHtml(win.term || "이번 학기")} 성적 확인: ${escapeHtml(myInfoDay(win.from))} ~ ${escapeHtml(myInfoDay(win.to))}</p>`;
+  }
+  const body = `
+    <div class="myinfo-gpa">
+      <div><b>${Number(s.gpa).toFixed(2)}</b><span>/ ${s.gpaScale || 4.3}</span></div>
+      <dl>
+        <dt>백분위</dt><dd>${s.percent != null ? `${s.percent}점` : "-"}</dd>
+        <dt>이수</dt><dd>${escapeHtml(creditText(s.earnedCredits))}${s.attemptedCredits && s.attemptedCredits !== s.earnedCredits ? ` / 신청 ${escapeHtml(creditText(s.attemptedCredits))}` : ""}</dd>
+      </dl>
+    </div>
+    ${areas ? `<div class="myinfo-chips">${areas}</div>` : ""}
+    ${terms ? `<table class="myinfo-table"><thead><tr><th>학기</th><th>취득</th><th class="num">평점</th></tr></thead><tbody>${terms}</tbody></table>` : ""}
+    ${winNote}`;
+  return myInfoCard("grades", "성적", body);
+}
+
+function myInfoCoursesCard(courses, term) {
+  const now = (courses || []).filter((c) => c.term === term);
+  if (!now.length) return myInfoCard("courses", "이번 학기 수강", myInfoEmpty("수강 과목이 없어요."));
+  const total = now.reduce((sum, c) => sum + (Number(c.credits) || 0), 0);
+  const rows = now
+    .map((c) => `
+      <li>
+        <div class="myinfo-row-main"><b>${escapeHtml(c.title || c.code)}</b>
+          <span class="myinfo-soft">${escapeHtml([c.code && c.section ? `${c.code}-${c.section}` : c.code, c.professor].filter(Boolean).join(" · "))}</span></div>
+        <div class="myinfo-row-side">${escapeHtml(creditText(c.credits))}<span class="myinfo-soft">${escapeHtml(c.category || "")}</span></div>
+        ${c.time ? `<div class="myinfo-row-sub">${escapeHtml(c.time)}</div>` : ""}
+      </li>`)
+    .join("");
+  return myInfoCard("courses", "이번 학기 수강", `<ul class="myinfo-list">${rows}</ul>`,
+    { note: `${term} · ${creditText(total)}`, count: now.length });
+}
+
+function myInfoExamsCard(exams) {
+  const today = new Date().toISOString().slice(0, 10);
+  const list = exams || [];
+  if (!list.length) return myInfoCard("exams", "시험 시간표", myInfoEmpty("올라온 시험 일정이 없어요."));
+  const rows = list
+    .map((e) => `
+      <li class="${e.date && e.date < today ? "past" : ""}">
+        <div class="myinfo-date">${escapeHtml(myInfoDay(e.date))}</div>
+        <div class="myinfo-row-main"><b>${escapeHtml(e.title || e.code)}</b>
+          <span class="myinfo-soft">${escapeHtml([e.kind, e.period].filter(Boolean).join(" · "))}</span></div>
+        <div class="myinfo-row-sub">${escapeHtml(e.room || "")}</div>
+      </li>`)
+    .join("");
+  const next = list.filter((e) => e.date >= today).length;
+  return myInfoCard("exams", "시험 시간표", `<ul class="myinfo-list dated">${rows}</ul>`,
+    { note: next ? `남은 시험 ${next}개` : "이번 학기 시험은 끝났어요" });
+}
+
+function myInfoMakeupsCard(makeups) {
+  if (!(makeups || []).length) return myInfoCard("makeups", "휴강·보강", myInfoEmpty("휴강·보강 공지가 없어요."));
+  const rows = makeups
+    .map((m) => `
+      <li>
+        <div class="myinfo-row-main"><b>${escapeHtml(m.title || m.code)}</b>
+          <span class="myinfo-soft">${escapeHtml(m.professor || "")}</span></div>
+        <div class="myinfo-row-sub">휴강 ${escapeHtml(myInfoDay(m.cancelledOn))} ${escapeHtml(m.cancelledPeriod || "")}
+          → 보강 ${escapeHtml(myInfoDay(m.makeupOn))} ${escapeHtml(m.makeupPeriod || "")}</div>
+        ${m.note ? `<div class="myinfo-row-sub myinfo-soft">${escapeHtml(m.note)}</div>` : ""}
+      </li>`)
+    .join("");
+  return myInfoCard("makeups", "휴강·보강", `<ul class="myinfo-list">${rows}</ul>`, { count: makeups.length });
+}
+
+function myInfoScholarCard(rows) {
+  if (!(rows || []).length) return myInfoCard("scholarships", "장학금", myInfoEmpty("받은 장학금 기록이 없어요."));
+  const year = String(new Date().getFullYear());
+  const yearSum = rows.filter((r) => String(r.month || "").startsWith(year)).reduce((s, r) => s + (Number(r.paid ?? r.total) || 0), 0);
+  const list = rows
+    .slice(0, 8)
+    .map((r) => `
+      <li>
+        <div class="myinfo-row-main"><b>${escapeHtml(r.month)}</b>
+          <span class="myinfo-soft">${escapeHtml(Object.keys(r.items || {}).join(" · "))}</span></div>
+        <div class="myinfo-row-side">${escapeHtml(wonText(r.paid ?? r.total))}</div>
+      </li>`)
+    .join("");
+  return myInfoCard("scholarships", "장학금", `<ul class="myinfo-list">${list}</ul>`,
+    { note: `${year}년 ${wonText(yearSum)}`, count: rows.length });
+}
+
+function myInfoReserveCard(rows) {
+  if (!(rows || []).length) return myInfoCard("reservations", "설비 예약", myInfoEmpty("설비 예약이 없어요."));
+  const today = new Date().toISOString().slice(0, 10);
+  const list = [...rows]
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+    .slice(0, 6)
+    .map((r) => `
+      <li class="${r.date && r.date < today ? "past" : ""}">
+        <div class="myinfo-date">${escapeHtml(myInfoDay(r.date))}</div>
+        <div class="myinfo-row-main"><b>${escapeHtml(r.facility || r.title)}</b>
+          <span class="myinfo-soft">${escapeHtml([r.start && r.end ? `${r.start}~${r.end}` : "", r.status].filter(Boolean).join(" · "))}</span></div>
+      </li>`)
+    .join("");
+  return myInfoCard("reservations", "설비 예약", `<ul class="myinfo-list dated">${list}</ul>`, { count: rows.length });
+}
+
+function myInfoHistoryCard(g) {
+  const courses = g?.courses || [];
+  if (!courses.length) return "";
+  const byTerm = new Map();
+  courses.forEach((c) => {
+    if (!byTerm.has(c.term)) byTerm.set(c.term, []);
+    byTerm.get(c.term).push(c);
+  });
+  const blocks = [...byTerm.entries()]
+    .map(([term, list]) => `
+      <details class="myinfo-term" ${byTerm.size === 1 ? "open" : ""}>
+        <summary>${escapeHtml(term)} <span class="myinfo-soft">${list.length}과목</span></summary>
+        <table class="myinfo-table">
+          <thead><tr><th>과목</th><th>구분</th><th class="num">학점</th><th class="num">성적</th></tr></thead>
+          <tbody>${list
+            .map((c) => `<tr><td>${escapeHtml(c.title)} <span class="myinfo-soft">${escapeHtml(c.code || "")}</span></td>
+              <td>${escapeHtml(c.category || "")}</td><td class="num">${c.credits ?? ""}</td>
+              <td class="num"><b>${escapeHtml(c.grade || "")}</b></td></tr>`)
+            .join("")}</tbody>
+        </table>
+      </details>`)
+    .join("");
+  return myInfoCard("history", "지난 성적", blocks, { wide: true, count: courses.length });
+}
+
+// 꼴을 미리 모르는 기록(해외 프로그램·졸업 시뮬레이션·인건비): 있으면 원래 칸 이름 그대로 보여 준다
+function myInfoGenericCard(key, title, rows) {
+  if (!(rows || []).length) return "";
+  const list = rows
+    .slice(0, 6)
+    .map((r) => `<li><div class="myinfo-row-sub">${escapeHtml(Object.values(r).slice(0, 6).join(" · "))}</div></li>`)
+    .join("");
+  return myInfoCard(key, title, `<ul class="myinfo-list">${list}</ul>`, { count: rows.length });
+}
+
+function renderMyInfo() {
+  const grid = $("#myInfoGrid");
+  if (!grid) return;
+  const d = state.myInfo;
+  if (!d) {
+    grid.innerHTML = myInfoEmpty("불러오는 중이에요.");
+    loadMyInfo();
+    return;
+  }
+  const info = d.info || {};
+  const job = d.job || {};
+  const st = d.state || {};
+  const has = Boolean(info.updatedAt);
+  const running = Boolean(job.running);
+
+  const sub = $("#myInfoSub");
+  if (sub) {
+    sub.textContent = has
+      ? tr(`${agoText(info.updatedAt)} 학생포털에서 가져왔어요. Claude 연결로도 물어볼 수 있어요.`)
+      : tr("학생포털에서 내 학적·성적·수강·장학을 모아 이 컴퓨터에 둡니다.");
+  }
+  const step = $("#myInfoStep");
+  if (step) {
+    const err = !running && (job.error || st.lastError);
+    step.hidden = !running && !err;
+    step.classList.toggle("error", Boolean(err));
+    step.textContent = running ? tr(job.step || "가져오는 중") : err ? tr(err) : "";
+  }
+  const connect = $("#myInfoConnect");
+  if (connect) {
+    connect.hidden = running || Boolean(d.connected);
+    $("#myInfoConnectTitle").textContent = tr(d.hasSession ? "포털 로그인이 끝났어요" : "학생포털 연결");
+    $("#myInfoConnectLabel").textContent = tr(d.hasSession ? "다시 연결" : "포털 연결");
+  }
+  const refresh = $("#myInfoRefresh");
+  if (refresh) refresh.hidden = running || !d.connected;
+  const disc = $("#myInfoDisconnect");
+  if (disc) disc.hidden = running || !d.hasSession;
+
+  if (!has) {
+    grid.innerHTML = (d.loadError ? myInfoEmpty(d.loadError) : "") + myInfoLinksCard();
+    return;
+  }
+  const term = info.semesters?.[0]?.name || "";
+  const errs = Object.keys(info.errors || {});
+  grid.innerHTML = [
+    myInfoProfileCard(info.profile || {}),
+    myInfoGradesCard(info.grades, info.gradeWindow),
+    myInfoCoursesCard(info.courses, term),
+    myInfoExamsCard(info.exams),
+    myInfoMakeupsCard(info.makeups),
+    myInfoScholarCard(info.scholarships),
+    myInfoReserveCard(info.reservations),
+    myInfoGenericCard("global", "해외 프로그램", info.globalPrograms),
+    // 기록이 없어도 포털에서 새로 돌려 볼 수 있게 카드를 둔다
+    myInfoGenericCard("graduation", "졸업 시뮬레이션", info.graduationSimulations)
+      || myInfoCard("graduation", "졸업 시뮬레이션", myInfoEmpty("저장된 시뮬레이션이 없어요.")),
+    myInfoGenericCard("labor", "인건비 지급", info.laborPayments),
+    myInfoHistoryCard(info.grades),
+    `<section class="panel myinfo-card wide myinfo-claude">
+       <p>Claude 에서 'Daling' 커넥터를 쓰면 '내 평점 알려 줘', '다음 시험 언제야' 처럼 물어볼 수 있어요.${
+         errs.length ? ` 이번에 못 가져온 것: ${escapeHtml(errs.join(", "))}` : ""}</p>
+       <button type="button" class="button compact ghost" data-myinfo-claude>Claude 연결 설정</button>
+     </section>`,
+  ].join("");
 }
 
 function bindMealEvents() {
@@ -11277,11 +11896,24 @@ function renderDday() {
   today.setHours(0, 0, 0, 0);
 
   // 대학원만의 일정은 뺀다 (학부생 앱이다). 끝나지 않은 것만.
-  const upcoming = (state.academic || [])
+  const official = (state.academic || [])
     .filter((e) => e.kind !== "대학원")
     .map((e) => ({ e, tier: ddayTier(e.title), start: new Date(`${e.start}T00:00`), end: new Date(`${e.end || e.start}T00:00`) }))
-    .filter((x) => x.tier >= 0 && !Number.isNaN(x.start.getTime()) && x.end >= today)
-    .sort((a, b) => a.start - b.start);
+    .filter((x) => x.tier >= 0 && !Number.isNaN(x.start.getTime()) && x.end >= today);
+  // 내 과목의 시험 시각을 알면(나의 정보) '기말고사기간' 대신 남은 내 시험을 센다. 시험이 끝난 시각이 지나면 다음 과목으로.
+  // 내 시험이 하나도 남지 않은 기간은 그대로 둔다 — 포털에 안 올라오는 수업 중 시험이 있다.
+  const now = new Date();
+  const mine = portalItems()
+    .filter((it) => it.kind === "exam" && (it.end || new Date(it.date.getTime() + DAY_MS)) > now)
+    .map((it) => {
+      const day = new Date(it.date);
+      day.setHours(0, 0, 0, 0);
+      return { e: { title: it.title }, tier: 0, start: day, end: day, at: it.date, mine: it };
+    });
+  const upcoming = official
+    .filter((x) => x.tier !== 0 || !mine.some((m) => m.start >= x.start && m.start <= x.end))
+    .concat(mine)
+    .sort((a, b) => (a.at || a.start) - (b.at || b.start));
   // 석 달 안에 시험이나 정규 수강신청이 있으면 그것이 먼저. 없으면 가장 가까운 것.
   const soon = new Date(today.getTime() + 90 * 86400000);
   const next = upcoming.find((x) => x.tier <= 1 && x.start <= soon) || upcoming[0];
@@ -11294,23 +11926,24 @@ function renderDday() {
   const running = days <= 0;
   box.hidden = false;
   box.dataset.soon = String(!running && days <= 7);
-  $("#ddayNum").textContent = running ? "진행 중" : `D-${days}`;
+  $("#ddayNum").textContent = running ? (next.mine ? "오늘" : "진행 중") : `D-${days}`;
   $("#ddayTitle").textContent = next.e.title;
   const fmt = (d) => `${d.getMonth() + 1}.${d.getDate()}`;
-  $("#ddayWhen").textContent =
-    next.e.start === next.e.end
+  $("#ddayWhen").textContent = next.mine
+    ? [fmt(next.start), next.mine.sub].filter(Boolean).join(" · ")
+    : next.e.start === next.e.end
       ? fmt(next.start)
       : `${fmt(next.start)} ~ ${fmt(next.end)}`;
   // 그다음에 챙길 것 두 개를 작게
   const later = upcoming
     .filter((x) => x !== next && x.tier <= 2)
-    .sort((a, b) => a.tier - b.tier || a.start - b.start)
+    .sort((a, b) => a.tier - b.tier || (a.at || a.start) - (b.at || b.start))
     .slice(0, 2)
-    .sort((a, b) => a.start - b.start)
+    .sort((a, b) => (a.at || a.start) - (b.at || b.start))
     .map((x) => {
       const d = Math.round((x.start - today) / 86400000);
       const name = x.e.title.replace(/^대학 및 대학원\s*|^대학\s+/, "");
-      return `${name} ${d <= 0 ? "진행 중" : `D-${d}`}`;
+      return `${name} ${d <= 0 ? (x.mine ? "오늘" : "진행 중") : `D-${d}`}`;
     });
   const nextBox = $("#ddayNext");
   if (nextBox) nextBox.textContent = later.length ? `다음 · ${later.join(" · ")}` : "";
@@ -11909,6 +12542,7 @@ bindNowBar();
 bindShuttle();
 bindMealEvents();
 bindStorageTabs();
+bindMyInfo();
 bindFold();
 bindRichToolbar();
 bindAddressPicker();
@@ -13149,23 +13783,7 @@ async function dropMailsOnFolder(ids, key) {
   if (key === "trash") {
     const fromTrash = mails.filter((m) => m.folder === "trash");
     if (fromTrash.length) return showToast("이미 휴지통에 있습니다.");
-    const before = state.emails.emails;
-    state.emails.emails = before.filter((m) => !ids.includes(m.id));
-    renderEmails();
-    let done = 0;
-    for (const mail of mails) {
-      try {
-        const res = await api("/api/delete-email", {
-          method: "POST",
-          body: JSON.stringify({ uid: mail.uid, folder: mail.folder, permanent: false }),
-        });
-        if (res.ok) done += 1;
-      } catch (error) {
-        /* 아래에서 개수로 알린다 */
-      }
-    }
-    showToast(done ? `${done}통을 휴지통으로 옮겼습니다.` : "옮기지 못했습니다.");
-    await refreshAll();
+    await deleteEmails(mails);
     return;
   }
 
@@ -13530,6 +14148,20 @@ const TOUR_STEPS = [
   },
   {
     chapter: "편하게 쓰기",
+    view: "myinfo",
+    targets: ['.nav-item[data-view="myinfo"]'],
+    pose: "point",
+    area: "myinfo",
+    title: "나의 정보",
+    text: "학생포털의 내 학적·성적·수강·장학을 여기 모아 둘게.",
+    tips: [
+      "처음 한 번만 로그인 창에서 본인인증·2차 인증",
+      "평점·학기별 성적·시험 시간표·휴보강·장학금을 카드로",
+      "Claude 커넥터로 '내 평점 알려 줘'처럼 물어볼 수 있어",
+    ],
+  },
+  {
+    chapter: "편하게 쓰기",
     view: "dashboard",
     targets: [".nav-arrows", ".search-wrap"],
     pose: "reachup",
@@ -13548,16 +14180,6 @@ const TOUR_STEPS = [
     title: "나머지는 내가 알아서",
     text: "앱을 켜 두기만 하면 알아서 가져와. 언제 가져왔는지는 여기 적혀 있고, 지금 바로 받고 싶으면 새로고침을 눌러.",
     tips: ["메일 5분 · 과제 마감 1시간 · 강의자료 3시간마다"],
-  },
-  {
-    chapter: "설정",
-    view: "settings",
-    targets: ["#stLook"],
-    fallback: ['.nav-item[data-view="settings"]'],
-    pose: "shy",
-    area: "settings",
-    title: "옷 갈아입기",
-    text: "테마는 설정의 '화면'에서 골라. 기본과 다크가 있고, '자동'은 윈도우의 밝은·어두운 모드를 따라가.",
   },
   {
     chapter: "설정",
@@ -14144,13 +14766,14 @@ const SEARCH_ICON = {
   event: "calendar", notice: "alert", setting: "settings",
 };
 const SEARCH_VIEWS = [
-  ["dashboard", "대시보드", "홈 첫화면 시간표 셔틀 버스"],
+  ["dashboard", "대시보드", "홈 첫화면 시간표"],
   ["deadlines", "과제 마감", "숙제 과제 제출"],
   ["calendar", "캘린더", "달력 일정 학사일정"],
   ["courses", "강의", "개설강좌 수업 강좌"],
   ["files", "자료", "강의자료 파일 다운로드"],
   ["emails", "메일함", "이메일 편지"],
-  ["storage", "창고", "fglp 파견 지도"],
+  ["storage", "창고", "셔틀 버스 밥 행사 fglp 파견 지도"],
+  ["myinfo", "나의 정보", "학적 성적 평점 학점 수강 장학금 졸업 시험 시간표 포털"],
   ["settings", "설정", "환경설정 옵션"],
 ];
 
@@ -14191,9 +14814,22 @@ function buildSearchResults(query, opts = {}) {
     const s = matchScore(query, label, words);
     add("go", s && s + 5, { title: label, sub: "화면으로 가기", run: () => switchView(view) });
   });
+  // 창고 안의 탭은 그 탭까지 바로 연다
+  [
+    ["밥 주는 행사", "도시락 식사 간식 세미나", "meal"],
+    ["셔틀버스", "셔틀 버스 통근 출근 퇴근 노선 시간표", "shuttle"],
+    ["FGLP 지도", "파견 교환학생 해외 대학", "fglp"],
+  ].forEach(([title, words, tab]) => add("go", matchScore(query, title, words), {
+    title,
+    sub: "창고에서 보기",
+    run: () => {
+      switchView("storage");
+      setStorageTab(tab);
+    },
+  }));
   [
     ["지금 새로고침", "새로고침 동기화 가져오기", () => $("#refreshAllButton")?.click()],
-    ["테마 바꾸기", "테마 다크 색 화면", () => openSettingsAt("stLook")],
+    ["테마 바꾸기", "테마 다크 화이트 남색 색", () => $("#themeFlip")?.click()],
     // 작성 창은 메일함 안의 칸이라 먼저 메일함으로 간 뒤 연다
     ["메일 쓰기", "메일쓰기 보내기 작성 새메일", () => {
       switchView("emails");
@@ -14294,12 +14930,14 @@ function buildSearchResults(query, opts = {}) {
     window.setTimeout(() => openDayDetail(date.getDate()), 200);
   };
   calendarItems()
-    .filter((it) => it.kind === "event" || it.kind === "school" || it.kind === "mine")
+    .filter((it) => ["event", "school", "mine", "exam", "class", "reserve"].includes(it.kind))
     .forEach((it) =>
-      add("event", matchScore(query, it.title, it.full, it.sub), {
+      // 내 시험은 같은 말이 든 학사일정('기말고사기간')보다 앞에 — 무리마다 넷만 보여 밀려났다
+      add("event", bumpScore(matchScore(query, it.title, it.full, it.sub, EVENT_KIND[it.kind][0]), it.kind === "exam" ? 25 : 0), {
         title: it.title,
+        date: it.kind === "exam" ? ymd(it.date) : "",
         sub: `${it.date.getMonth() + 1}/${it.date.getDate()}${it.allDay ? "" : ` ${pad2(it.date.getHours())}:${pad2(it.date.getMinutes())}`} · ${
-          it.kind === "mine" ? "내 일정" : it.kind === "school" ? "학교 행사" : "세미나"
+          EVENT_KIND[it.kind][0]
         }`,
         run: () => openDay(it.date),
       }),
@@ -14649,7 +15287,6 @@ function renderStatusCard(task) {
     problem ? "누르면 설정으로 갑니다" : "누르면 자동 가져오기 설정으로 갑니다",
   ].join("\n");
 
-  renderAuthBanner(problem);
   const sig = `${tone}|${title}|${line}|${lightHtml}|${tip}`;
   if (card.dataset.sig === sig) return;
   card.dataset.sig = sig;
@@ -14662,33 +15299,6 @@ function renderStatusCard(task) {
   dot.classList.toggle("bad", tone === "bad");
   card.title = tip;
   card.dataset.target = problem ? "stAccounts" : "stAuto";
-}
-
-/** 로그인·연결이 끊긴 것('bad')은 어느 화면에서든 맨 위 한 줄로 알린다.
-    사이드바 맨 아래 카드는 창을 내려 두면 가려져서, 끊긴 줄 모르고 며칠 지나는 일이 있었다. '나중에' 는 같은 문제일 때만 접는다. */
-function renderAuthBanner(problem) {
-  const banner = $("#authBanner");
-  if (!banner) return;
-  const show = !!problem && problem.tone === "bad" && state.authDismissed !== problem.why;
-  banner.hidden = !show;
-  if (show) $("#authBannerTitle").textContent = problem.why;
-}
-$("#authBannerFix")?.addEventListener("click", () => openSettingsAt("stAccounts"));
-$("#authBannerLater")?.addEventListener("click", () => {
-  state.authDismissed = $("#authBannerTitle").textContent;
-  $("#authBanner").hidden = true;
-});
-
-function openSettingsAt(target) {
-  openSettings();
-  window.setTimeout(() => {
-    const el = document.getElementById(target);
-    if (!el) return;
-    el.scrollIntoView({ block: "start", behavior: "smooth" });
-    el.classList.remove("search-flash");
-    void el.offsetWidth;
-    el.classList.add("search-flash");
-  }, 220);
 }
 
 
@@ -16550,8 +17160,7 @@ function macDragRegions() {
       cy: ar && ar.height > 0 ? Math.round(ar.top + ar.height / 2) : 30,
       lx: sideBox && sideBox[2] < 100 && sideBox[1] <= 1 ? 12 : 20, // 메일함의 좁은(72px) 메뉴 안에 신호등이 들어가게
       // 앱의 자가 점검(CI)이 눌러 볼 자리
-      // 단추 자리는 늘 보이는 새로고침 (테마 단추는 설정 › 화면으로 옮겨 상단 바에 없다)
-      probe: { button: center(document.getElementById("refreshAllButton") || document.getElementById("themeFlip")), search: center(bar && bar.querySelector(".search-wrap")), nowbar: center(document.getElementById("nowBar")) },
+      probe: { button: center(document.getElementById("themeFlip")), search: center(bar && bar.querySelector(".search-wrap")), nowbar: center(document.getElementById("nowBar")) },
     };
   };
   const send = () => {
@@ -16691,15 +17300,9 @@ guardAppZoom(document);
 // 제목 줄 모드에서는 동기화 시각 글을 숨기므로, 같은 글을 새로고침 단추의 풍선 도움말로 옮겨 둔다
 (function mirrorLastSync() {
   const src = $("#lastSync");
-  const btn = $("#refreshAllButton");
-  if (!src || !btn) return;
-  const base = btn.title;
-  const sync = () => {
-    const text = (src.textContent || "").trim();
-    btn.title = text ? `${text}\n${base}` : base;
-  };
-  new MutationObserver(sync).observe(src, { childList: true, characterData: true, subtree: true });
-  sync();
+  if (!src) return;
+  new MutationObserver(paintRefreshTitle).observe(src, { childList: true, characterData: true, subtree: true });
+  paintRefreshTitle();
 })();
 
 /* ===== 실행 로그: 설정에서만 여는 떠 있는 창 =====

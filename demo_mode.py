@@ -677,11 +677,16 @@ def patch_mail(emails_path: Path, action: str, uid: Any, folder: str, **opts: An
     mails = data.get("emails") if isinstance(data, dict) else None
     if not isinstance(mails, list):
         return {"ok": False, "message": "메일을 찾지 못했습니다."}
+    # 여러 통 지우기(uids 목록)도 한 번에
+    many = isinstance(uid, (list, tuple, set))
     try:
-        uid = int(uid) if uid not in (None, "", "null") else None
+        if many:
+            uids = {int(u) for u in uid if str(u).strip().isdigit()}
+        else:
+            uids = {int(uid)} if uid not in (None, "", "null") else set()
     except (TypeError, ValueError):
-        uid = None
-    target = [m for m in mails if isinstance(m, dict) and (action == "mark-all-read" or m.get("uid") == uid)]
+        uids = set()
+    target = [m for m in mails if isinstance(m, dict) and (action == "mark-all-read" or m.get("uid") in uids)]
     if action == "mark-all-read":
         target = [m for m in target if m.get("folder") == folder and m.get("unread")]
     if not target:
