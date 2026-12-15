@@ -681,10 +681,10 @@ function switchView(view) {
    이제 상단 버튼 하나가 지금 화면에 맞춰 이름과 하는 일을 바꾼다.
    (설정에서 매일 도는 자동 동기화는 그대로 전체를 훑는다) */
 const VIEW_REFRESH = {
-  dashboard: { label: "전체 새로고침", hint: "마감·일정과 메일을 함께 다시 가져옵니다." },
+  dashboard: { label: "전체 새로고침", hint: "강의자료·마감·메일·공지를 모두 새로 가져옵니다." },
   deadlines: { label: "마감 새로고침", hint: "LMS에서 과제 마감일을 다시 가져옵니다." },
-  calendar: { label: "일정 새로고침", hint: "학사일정과 과제 마감을 다시 가져옵니다." },
-  courses: { label: "강의 새로고침", hint: "개설강좌 목록을 다시 가져옵니다." },
+  calendar: { label: "일정 새로고침", hint: "과제 마감·학사일정·학교 행사를 새로 가져옵니다." },
+  courses: { label: "강의 새로고침", hint: "LMS에서 강의 공지와 새 자료를 가져옵니다." },
   files: { label: "자료 새로고침", hint: "LMS 강의자료를 다시 받아 Drive에 정리합니다." },
   emails: { label: "메일 새로고침", hint: "학교 메일함을 다시 가져옵니다." },
   compose: { label: "메일 새로고침", hint: "학교 메일함을 다시 가져옵니다." },
@@ -731,6 +731,7 @@ const VIEW_SYNC_KINDS = {
   dashboard: ["deadlines", "emails"],
   deadlines: ["deadlines"],
   calendar: ["deadlines"],
+  courses: ["sync"],
   files: ["sync"],
   emails: ["emails"],
   compose: ["emails"],
@@ -750,7 +751,8 @@ async function waitForTask(maxMs = 180000, lane = "main") {
     try {
       const task = await api("/api/task");
       // 메일은 따로 도는 칸이라 메일만 기다린다 (자료 동기화가 끝나길 기다리지 않는다)
-      if (!(lane === "mail" ? task.mail?.running : task.running)) return true;
+      // finishing: 받은 자료를 폴더로 정리하는 중 · queued: 자동 확인이 끝나면 이어서 하기로 한 것 (아직 시작도 안 했다)
+      if (!(lane === "mail" ? task.mail?.running : task.running || task.finishing || task.queued)) return true;
     } catch (error) {
       return false;
     }
@@ -798,7 +800,23 @@ function renderLastSync() {
   node.hidden = false;
 }
 
+// 학생포털의 시험·휴보강·예약이 캘린더·D-day 에 쓰인다. 서버가 6시간마다 알아서 모으므로, 직접 눌렀을 때도 한 시간 안에 받았으면 두지 않는다
+function refreshPortalIfOld() {
+  const last = new Date(state.myInfo?.info?.updatedAt || 0).getTime();
+  if (!state.myInfo?.connected || state.myInfo?.job?.running || Date.now() - last < 3600000) return;
+  return myInfoAction("/api/my-info/refresh", "");
+}
+
 async function runViewRefresh(view) {
+  runViewRefresh.busy = true; // 끝나면 여기서 한 번 다시 받는다. pollLight 가 같은 것을 또 받지 않게
+  try {
+    await viewRefreshSteps(view);
+  } finally {
+    runViewRefresh.busy = false;
+  }
+}
+
+async function viewRefreshSteps(view) {
   // 체험 중에는 아무것도 새로 받지 않는다. 그대로 두면 공지·셔틀이 '새로 받았어요' 라고 알렸다
   if (DEMO_ON) {
     showToast("체험 중에는 쓸 수 없어요. 체험을 끝내고 계정을 넣으면 돼요.");
@@ -816,12 +834,16 @@ async function runViewRefresh(view) {
       break;
     case "calendar":
       await startRun("/api/refresh-deadlines", "일정 가져오는 중");
-      await waitForTask();
-      await loadAcademic(true);
+      await Promise.all([waitForTask(), loadAcademic(true), loadSchoolEvents(true), refreshPortalIfOld()]);
       break;
     case "courses":
-      await loadCatalog(true);
+      // 강의 화면에 보이는 공지·자료는 LMS 동기화로만 바뀐다. 예전에는 화면에 없는 개설강좌 목록을 다시 받아, 눌러도 바뀌는 것이 없었다.
+      // 개설강좌는 '시간표 편집' 을 펼쳐 둔 때만 함께 받는다
+      await startRun("/api/run", "강의 공지·자료 가져오는 중", { confirm: true, mode: "fast" });
+      await Promise.all([waitForTask(), $("#catalogPanel")?.hidden === false ? loadCatalog(true) : null]);
       break;
+    case "settings":
+      break; // 연결 상태만 다시 본다. 예전에는 설명과 달리 LMS·메일에 새로 로그인했다
     case "files":
       // 자료는 LMS에서 새로 받아 Drive까지 정리하는 전체 동기화가 맞다
       // 직접 누른 새로고침은 빠짐없이 (전체 검사). 3시간마다 도는 자동은 빠른 검사.
@@ -844,10 +866,14 @@ async function runViewRefresh(view) {
       else await loadMyInfo();
       break;
     default:
-      // 메일은 따로 돌 수 있으니 함께 시작하고 둘 다 기다린다
-      await startRun("/api/refresh-deadlines", "마감·일정 가져오는 중");
-      await startRun("/api/refresh-emails", "메일 가져오는 중");
-      await Promise.all([waitForTask(), waitForTask(180000, "mail")]);
+      // '전체' 새로고침. 예전에는 마감·메일만 받아 새 자료·강의 공지·학교 공지는 그대로였다.
+      // 자료 동기화가 같은 LMS 로그인으로 마감까지 받으므로 마감을 따로 받지 않는다. 학사일정·셔틀처럼 거의 안 바뀌는 것은 두고,
+      // 메일은 따로 돌 수 있으니 함께 시작해 모두 기다린다
+      await Promise.all([
+        startRun("/api/run", "자료·마감 가져오는 중", { confirm: true, mode: "fast" }),
+        startRun("/api/refresh-emails", "메일 가져오는 중"),
+      ]);
+      await Promise.all([waitForTask(), waitForTask(180000, "mail"), loadNotices(true, true), refreshPortalIfOld()]);
   }
   await refreshAll();
 }
@@ -3779,7 +3805,9 @@ function renderEmails() {
     folderPool = folderPool.filter((m) => m.hasAttachment || (m.attachments || []).length);
 
   const unreadInFolder = folderPool.filter((m) => m.unread).length;
-  $("#emailsUpdatedAt").textContent = data.updatedAt
+  // 새 메일이 없으면 메일 파일을 다시 쓰지 않으므로(email_reader._same_as_saved) 확인한 때는 health 에서 본다
+  const checkedAt = state.health?.lastSuccess?.emails || data.updatedAt;
+  $("#emailsUpdatedAt").textContent = checkedAt
     ? `${folderPool.length}통${unreadInFolder ? ` · 안읽음 ${unreadInFolder}` : ""}`
     : "아직 가져온 메일이 없습니다. '새로고침'을 눌러 주세요.";
   // "모두 읽음" 버튼: 받은편지함에 안읽음 있을 때만
@@ -6623,7 +6651,10 @@ function renderCalendarDayList(byDay) {
 async function refreshAll() {
   refreshAll.full = Date.now();
   try {
-    const [status, files, task, deadlines, selection, emails, config, myEvents, timetable, courseState, health, courseStaff] = await Promise.all([
+    // 자료 도장(dataStamp)이 든 health 를 먼저 받는다. 받는 사이에 파일이 바뀌면 다음 확인에서 도장이 달라 다시 받는다
+    // (마지막 동기화 시각도 여기 들어 있다)
+    const health = await api("/api/health").catch(() => null);
+    const [status, files, task, deadlines, selection, emails, config, myEvents, timetable, courseState, courseStaff] = await Promise.all([
       api("/api/status"),
       api("/api/files"),
       api("/api/task"),
@@ -6635,14 +6666,13 @@ async function refreshAll() {
       api("/api/timetable").catch(() => ({ entries: [] })),
       // 수강 과목 목록 (자료가 없는 과목도 강의 화면에 떠야 한다)
       api("/api/course-state").catch(() => ({ current: [] })),
-      // 마지막 동기화 시각 (자동 가져오기가 기본이라, 언제 했는지 보여 준다)
-      api("/api/health").catch(() => null),
       // 과목별 교수·조교 (LMS 코스 사용자 + 조직도 이메일)
       api("/api/course-staff").catch(() => ({ courses: {} })),
     ]);
     if (health) {
       state.health = health;
-      state._healthSig = JSON.stringify(health.lastSuccess || {}) + (health.outsideChanges || 0);
+      state._dataStamp = health.dataStamp;
+      state._outside = health.outsideChanges || 0;
     }
     state.offline = false;
     renderLastSync();
@@ -6650,8 +6680,8 @@ async function refreshAll() {
     state.myEvents = myEvents.events || [];
     state.courseState = courseState || { current: [] };
     setCourseStaff(courseStaff?.courses || {}, courseStaff?.past || {}, courseStaff?.people || {});
-    // 학사일정은 하루 한 번만 받아오면 되므로 첫 로드 때만 요청한다
-    loadAcademic();
+    // 학교 공지·행사·셔틀·학사일정: 한 시간에 한 번만 묻는다 (loadSchoolFeeds)
+    loadSchoolFeeds();
     // 나의 정보의 시험·휴보강·예약이 캘린더·D-day 에 쓰인다. 서버가 뒤에서 6시간마다 다시 모으므로 여기서도 다시 읽는다
     // (모아 둔 파일만 읽는다 — 포털에 묻지 않는다)
     if (!state.myInfo?.job?.running) loadMyInfo();
@@ -6686,6 +6716,7 @@ async function refreshAll() {
     if (newMailNote) newMailNote.textContent = unreadInbox ? "안 읽은 메일" : "모두 읽었습니다";
     renderTask(task);
     state._taskRunning = Boolean(task.running || task.mail?.running); // 메일 칸이 끝났을 때도 다시 받는다
+    state._mainRunning = Boolean(task.running);
     if (state.courseAnn !== null) loadCourseAnn();
   } catch (error) {
     // 앱 서버가 잠깐 없을 때(재설치·재시작) 12초마다 같은 오류를 띄우지 않는다.
@@ -6708,18 +6739,25 @@ async function pollLight() {
       return refreshAll();
     }
     const wasRunning = state._taskRunning;
+    const mainRan = state._mainRunning;
+    state._mainRunning = Boolean(task.running);
     state._taskRunning = Boolean(task.running || task.mail?.running); // 메일 칸이 끝났을 때도 다시 받는다
     if (health) state.health = health;
     renderTask(task);
     renderLastSync();
     renderStatusCard(task);
     // outsideChanges: Claude 연결이 숨김·폴더·마감을 바꾼 횟수. 바로 다시 받아야 화면이 옛 목록으로 덮어쓰지 않는다
-    const sig = JSON.stringify(health?.lastSuccess || {}) + (health?.outsideChanges || 0);
+    if (runViewRefresh.busy && !task.running) return; // 직접 누른 새로고침이 끝나면 그쪽이 한 번 다시 받는다
+    const outside = health && (health.outsideChanges || 0) !== state._outside;
+    const changed = health && health.dataStamp !== state._dataStamp; // 자료 파일이 하나라도 바뀌었나 (web_ui.data_stamp)
     const since = Date.now() - (refreshAll.full || 0);
-    const changed = health && sig !== state._healthSig;
     const finished = wasRunning && !state._taskRunning;
-    // 작업 중에는 새로 받은 파일이 조금씩 보이도록 20초마다, 평소에는 90초마다 한 번은 전부 받는다
-    if (changed || finished || since > (task.running ? 20000 : 90000)) return refreshAll();
+    // 바뀐 것이 있을 때만 전부 받는다: 작업이 막 끝났으면 바로, 작업 중에는 새 파일이 조금씩 보이게 20초마다, 평소에는 90초마다.
+    // 예전에는 바뀐 것이 없어도 90초마다, 새 메일이 없어도 메일 확인 때마다 1.8MB 를 다시 받았다.
+    // 자료·마감 작업이 끝난 때와 10분마다는 도장과 상관없이 받는다(앱 밖에서 지운 파일처럼 도장에 안 잡히는 것)
+    const full = outside || (mainRan && !state._mainRunning) || since > 600000
+      || (changed && (finished || since > (task.running ? 20000 : 90000)));
+    if (full) return refreshAll();
   } catch (error) {
     if (!state.offline) {
       state.offline = true;
@@ -6741,9 +6779,10 @@ async function startRun(path, label, payload = {}) {
   try {
     const data = await api(path, { method: "POST", body: JSON.stringify(payload) });
     showToast(data.message || `${label} 시작`);
-    await refreshAll();
+    // 막 시작해 아직 바뀐 자료가 없다. 진행 막대만 띄운다 (예전에는 여기서도 전부 다시 받아 한 번 누르면 세 번 받았다)
+    renderTask(await api("/api/task"));
   } catch (error) {
-    showToast(error.message);
+    showToast(humanError(error));
   }
 }
 
@@ -11162,7 +11201,7 @@ function bindDashDrag(view) {
 /* 학교 행사/세미나 게시판(공공데이터 API, 서버가 6시간 캐시). 달빛제·헌혈캠페인·학위수여식처럼
    학교가 공식으로 올린 행사라 메일에서 날짜를 짐작한 것보다 정확하다. 같은 행사 메일은 서버가 캘린더에서 뺀다. */
 function loadSchoolEvents(force = false) {
-  api(`/api/school-events${force ? "?force=1" : ""}`)
+  return api(`/api/school-events${force ? "?force=1" : ""}`)
     .then((res) => {
       const items = Array.isArray(res.items) ? res.items : [];
       if (!items.length && (state.schoolEvents || []).length) return;
@@ -11172,21 +11211,22 @@ function loadSchoolEvents(force = false) {
     .catch(() => {});
 }
 
-function loadAcademic(force = false) {
-  if (force) {
-    // 상단 '일정 새로고침'이 부르는 경우: 캐시 판단을 건너뛴다
-    state.academicLoaded = false;
-    state.academicTriedAt = 0;
-  }
-  if (state.academicLoaded) return;
+/* 학교 홈페이지에서 오는 것들. 한 시간에 한 번 앱 서버에 묻고, 정말 새로 받을지는 서버가 원본이 바뀌는 주기에 맞춰 정한다
+   (공지 1시간 · 학교 행사 6시간 · 셔틀 하루 · 학사일정 7일).
+   예전에는 앱을 켤 때 한 번만 받아, 며칠씩 켜 두면 공지·행사가 켠 날에 멈춰 있었다. */
+function loadSchoolFeeds() {
   const now = Date.now();
-  if (state.academicTriedAt && now - state.academicTriedAt < 60000) return;
+  const gap = state.academicLoaded ? 3600000 : 60000;
+  if (state.academicTriedAt && now - state.academicTriedAt < gap) return;
   state.academicTriedAt = now;
+  loadNotices();
+  loadShuttle();
+  loadSchoolEvents();
+  loadAcademic();
+}
 
-  loadNotices(force);
-  loadShuttle(); // 셔틀은 창고에서 새로 받는다. '일정 새로고침' 이 셔틀까지 받아 알림을 띄우던 것을 뺐다
-  loadSchoolEvents(force);
-  api(`/api/academic-calendar${force ? "?refresh=1" : ""}`)
+function loadAcademic(force = false) {
+  return api(`/api/academic-calendar${force ? "?refresh=1" : ""}`)
     .then((res) => {
       // 서버가 200으로 {ok:false}를 줄 수 있다. 이때 성공으로 치면 안 된다.
       if (!res.ok || !(res.events || []).length) return;
@@ -11971,16 +12011,16 @@ function renderNotices() {
     .join("");
 }
 
-function loadNotices(refresh) {
+function loadNotices(refresh, quiet = false) {
   return api(`/api/notices${refresh ? "?refresh=1" : ""}`)
     .then((res) => {
       if (!res.ok && !(res.items || []).length) {
-        if (refresh) showToast(res.message || "공지를 받지 못했어요.");
+        if (refresh && !quiet) showToast(res.message || "공지를 받지 못했어요.");
         return;
       }
       state.notices = res.items || [];
       renderNotices();
-      if (refresh) showToast(`공지 ${state.notices.length}건을 새로 받았어요.`);
+      if (refresh && !quiet) showToast(`공지 ${state.notices.length}건을 새로 받았어요.`);
     })
     .catch(() => {
       /* 학교 홈페이지가 응답하지 않아도 앱은 그대로 쓴다 */

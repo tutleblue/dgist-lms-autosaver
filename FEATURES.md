@@ -58,7 +58,7 @@ Daling.exe (PyInstaller onedir, Python 3.14)
 | 기능 | 설명 | 코드 |
 |---|---|---|
 | 검색창 | 120ms 기다렸다가 지금 화면만 다시 그림 | `#searchInput` 핸들러 |
-| 새로고침 버튼 | 화면마다 이름과 동작이 바뀜. 메일함·메일 쓰기에서는 숨김(메일함 안에 제 새로고침이 있다). 마지막 동기화 시각(`#lastSync`)과 한 알약(`.sync-pill`)에 묶임. 1280px 이하에서는 아이콘만. 검색은 Ctrl+K | `VIEW_REFRESH`, `runViewRefresh`, `updateRefreshButton` |
+| 새로고침 버튼 | 화면마다 이름과 동작이 바뀜. 메일함·메일 쓰기에서는 숨김(메일함 안에 제 새로고침이 있다). 마지막 동기화 시각(`#lastSync`)과 한 알약(`.sync-pill`)에 묶임. 1280px 이하에서는 아이콘만. 검색은 Ctrl+K | `VIEW_REFRESH`, `viewRefreshSteps`, `updateRefreshButton`. 화면별로 받는 것은 4.7 표 |
 | 통합 검색 | 상단 검색창. 치는 동안 과목·자료·과제·메일·일정(메일 행사·내 일정·학사일정)·공지·설정을 무리별로 보여 주고 고르면 이동. 초성 검색, ↑↓/Enter/Esc, Ctrl+K. 과제·찾지 못한 자료는 그 화면을 이름으로 거름(검색창을 비우면 풀림) | `buildSearchResults`, `renderSearchPop`, `bindSearchPop`, `matchScore` |
 | 마지막 동기화 표시 | "자동 · 마감 16시간 전 · 메일 1분 전" | `renderLastSync`, `/api/health` |
 | 위쪽 진행 막대 | 동기화 단계 또는 삼성 노트 진행 | `showTopProgress`, `renderTask`, `watchNotesJob` |
@@ -250,7 +250,7 @@ GitHub 업데이트 확인 버튼은 뺐다. 설치형은 새 설치 파일로 �
 ### 4.1 LMS 자료 동기화 (`lms_crawler.py`)
 
 1. `browser_setup.launch_lms_browser()`로 브라우저를 띄움. **Windows 는 깔려 있는 Microsoft Edge**(Playwright `channel="msedge"`)를 써서 아무것도 받지 않는다. Edge 가 없거나 못 띄우면 예전처럼 Chromium headless shell(`%LOCALAPPDATA%\ms-playwright`, 처음 한 번 270MB)을 받아 쓴다. 맥·리눅스는 headless shell 그대로. 작업 로그에 `LMS 접속 브라우저: Microsoft Edge 155…` 한 줄을 남긴다.
-2. `login_lms()`: SAML 로그인. `networkidle`을 쓰지 않고 선택자·URL·`/users/me` 응답으로 기다림.
+2. `login_lms()`: SAML 로그인. `networkidle`을 쓰지 않고 선택자·URL·`/users/me` 응답으로 기다림. 로그인 뒤 LMS 로 넘어오지 않고 `/saml2/idp/response` 에 머무는 것이 정상이라 그 주소도 끝으로 본다(LMS 주소만 기다리면 늘 45초를 다 쓴다). 그다음 `institution-page` 를 열어 `/ultra` 로 돌아온 뒤에 API 를 묻는다 — 도는 중에 물으면 4초가 10초로 늘었다.
 3. 과목 목록 → 과목 4개씩 병렬 `crawl_course`
 4. `process_content` 재귀:
    - Zoom·외부 링크·설문·"class recording" 건너뜀
@@ -343,6 +343,25 @@ LMS 브라우저를 Edge 로 바꾼 까닭 (2026-10-15): Playwright 가 받는 `
 - **매일 예약 동기화**: `SCHEDULE_TIME`(기본 08:00)이 지났고 `last_sync.json`의 날짜가 오늘이 아니면 실행. 끝나면 Windows 알림.
 - **주기 실행** (`next_due_job`): `health.json`의 마지막 성공 시각 기준으로 메일 → 마감 → 자료 순서로 하나만. 실패 뒤에는 그 작업의 마지막 실패 시각(`failures.<kind>.at`)부터 주기의 절반(최소 5분), 잇달아 실패하면 두 배씩(최대 6시간) 쉼.
 - 결과는 `record_task_result`가 `health.json`에 기록 → 화면의 마지막 동기화 표시와 경고 배너.
+- **새로고침마다 받는 것과 주기** (2026-12-15, 1.12.69). 원본이 바뀌는 주기에 맞춘다. 줄인 것과 일부러 둔 것:
+
+  | 무엇 | 저절로 | 직접 누를 때 |
+  |---|---|---|
+  | 메일 | 5분(안 볼 때 15분) | 전체·메일·행사 새로고침 |
+  | 과제 마감 | 1시간. 자료 동기화가 마감까지 받으면 그것도 친다(`run_process`) | 전체(자료와 한 번에)·마감·일정 |
+  | 강의자료·강의 공지 | 3시간 빠른 검사, 하루 한 번 전체 검사 | 전체·강의(빠른), 자료(전체 검사) |
+  | 교수·조교 | 하루(`STAFF_KEEP_HOURS`) | — |
+  | Drive 대조 | 올릴 것이 바뀐 때, 아니어도 하루 한 번(`main._drive_unchanged`, 도장은 `drive_status.json signature`) | 자료(늘 대조) |
+  | 구글 캘린더(메일 일정) | 보낼 일정이 바뀐 때, 아니어도 하루 한 번(`gcal_sync_state.json`) | 설정의 단추 |
+  | 학교 공지 / 행사 / 셔틀 / 학사일정 | 1시간 / 6시간 / 하루 / 7일 (화면은 한 시간마다 `loadSchoolFeeds`, 받을지는 서버 캐시가 정함) | 전체(공지)·일정(행사·학사일정)·셔틀 |
+  | 학생포털 | 6시간, 세션 살피기 15분 | 정보. 전체·일정은 받은 지 1시간이 넘었을 때만 |
+
+  - 실측(21과목·과제 104개·자료 440개): 로그인 49초 → 3초, 마감 요청 126 → 36번, 빠른 동기화 요청 596 → 327번, Drive 대조 23초 → 건너뜀. 마감·공지·자료 기록은 전과 똑같다.
+  - 제출 상태는 과목마다 한 번 `gradebook/users/me` 로, 하위 항목은 `hasChildren` 이 있거나 폴더일 때만 묻는다(나머지는 늘 400).
+  - 새 메일이 없으면 `emails.json` 을 다시 쓰지 않는다(`email_reader._same_as_saved`, 도장은 `emails_saved.json`). 날이 바뀌면 한 번은 쓴다 — '며칠째 답장 안 함' 같은 날짜 계산이 파일 도장을 보고 다시 돈다.
+  - 작업이 끝난 뒤 폴더 정리(약 8초) 동안은 `finishing` 이라 자동 실행이 같은 일을 또 시작하지 않는다(성공 시각은 정리 뒤에 적힌다).
+  - 구글이 `Project … has been deleted` 로 거절하면(앱의 Cloud 프로젝트 `dgist-lms-autosaver-2` 가 지워짐, 2026-12-15 실측) 재로그인으로 낫지 않는다. `explain_error` 가 그렇게 말한다.
+  - 일부러 그대로: 메일 5분, 마감 1시간(알림이 제출 여부를 봐야 한다), 포털 세션 15분(안 하면 끊긴다).
 - **앱을 꺼 둬도 하루 한 번** (2026-11-09, 1.12.56, `background_sync.py`·`app.run_background`). 사용자: 백그라운드에서 하루에 한 번은 자동으로 동기화. 위 자동 실행은 앱이 켜져 있을 때만 돈다(창을 닫으면 앱이 끝난다).
   - 운영체제 예약에 `Daling --autosaver-background` 를 `SCHEDULE_TIME` 에 매일 건다. Windows 작업 스케줄러 `Daling Daily Sync`(내 계정, 로그인해 있을 때만, `StartWhenAvailable` — 꺼져 있어 놓친 날은 켜진 뒤 곧, 배터리에서도, 2시간 제한), 맥 `~/Library/LaunchAgents/app.daling.desktop.background.plist`(`StartCalendarInterval`, `launchctl bootstrap` 으로 바로 적용), 리눅스 `~/.config/systemd/user/daling-background.{service,timer}`(`Persistent=true`, systemctl 이 없으면 줄을 숨김). Store 판(MSIX)·소스 실행·공유 웹사이트는 지원 안 함(설정 줄 숨김).
   - 설정 `BACKGROUND_SYNC`(기본 켜짐) — 설정 › 자동으로 가져오기 '꺼 둬도 하루 한 번'(`/api/background-sync`). 앱을 켤 때마다 `background_sync.refresh` 가 설정·실행 파일 자리·시각대로 맞춘다(`background_sync.json` 의 `registered` 와 같고 예약이 있으면 아무것도 안 함). '하루 한 번 꼼꼼히' 시각을 바꾸면 예약 시각도 바뀐다. 삭제 프로그램이 예약을 지운다(`daling.iss` `[UninstallRun]`).
@@ -604,7 +623,7 @@ GitHub raw에서 `UPDATE_FILES`를 모두 받은 뒤에만 덮어씁니다.
 ## 데이터 파일 쓰기와 화면 갱신 (2026-09-25)
 - 데이터 JSON 은 모두 `runtime_config.atomic_write_text`/`atomic_write_json`(임시 파일 → `os.replace`)으로 쓴다. 제자리 쓰기는 읽는 쪽이 반쯤 쓰인 파일을 봐서 '자료 0개'가 됐다 (재현: 300번 읽기 중 223번 깨짐 → 0번).
 - `web_ui.get_files`·`get_emails` 는 파일이 있는데 못 읽으면 직전 결과를 준다 (`_MetadataUnreadable`).
-- 화면은 `pollLight`(작업 상태 + `/api/health`)만 12초(작업 중 2초, 끊김 5초)마다 묻고, `health.lastSuccess` 가 바뀌거나 작업이 끝나면, 또는 90초(작업 중 20초)마다 `refreshAll` 로 전부 받는다. 연결이 끊기면 `state.offline` 으로 한 번만 알린다.
+- 화면은 `pollLight`(작업 상태 + `/api/health`)만 12초(작업 중 2초, 끊김 5초)마다 묻고, 자료가 바뀐 때만 `refreshAll` 로 전부 받는다. 바뀌었는지는 health 의 `dataStamp`(`web_ui.data_stamp`: 데이터 폴더 json 들의 고친 때·크기 + 오늘 날짜, 화면과 상관없는 기록은 `_STAMP_SKIP`)로 본다. 작업이 끝났으면 바로, 평소 90초·작업 중 20초 간격. 자료·마감 작업이 끝난 때, Claude 가 바꾼 때, 10분마다는 도장과 상관없이 받는다. 연결이 끊기면 `state.offline` 으로 한 번만 알린다.
 
 ## 받는 사람 자동완성 (2026-09-26)
 - DGIST 메일은 보내는 이름을 `이름/직위/부서` 또는 `이름/학과 (학생)` 로 붙인다. `app.js splitAffiliation` 이 이를 이름·소속으로 쪼개고, `mailContacts` 가 모든 메일의 보낸이·받는이에서 연락처를 모은다(소속이 적힌 이름을 한 번이라도 보면 그걸 씀).
@@ -703,7 +722,7 @@ GitHub raw에서 `UPDATE_FILES`를 모두 받은 뒤에만 덮어씁니다.
 - 본문: 평문으로 바꾸기 전에 `<del>/<s>/<strike>`·line-through 를 `~~글~~` 로, `<li>` 를 `• ` 로 바꿔 둔다(`lms_crawler._announcement_html`). 화면은 `annTextHtml` 이 `<del>` 로 그린다. 시험 범위에서 뺀 단원이 취소선 없이 범위처럼 보였던 실제 공지 때문(2026-10-09).
 - 읽기 창 넘기기: 끌기(가로로 12px 넘게, 70px 넘으면 넘김)·트랙패드 가로 쓸기·←/→ 키 → `goAnn`. 왼쪽으로 밀면 '다음 공지'(더 최근). 끝이면 살짝 튕김.
 - 새 공지 알림 `app.check_announcement_alerts` (스위치 `NOTIFY_NEW_FILES` 를 함께 씀, `alerts.json` 의 `ann`, 처음엔 기억만).
-- LMS '메시지'는 못 가져온다: 2026-09-28 실측 `/learn/api/public/v1/courses/{id}/messages` → 400, `/learn/api/v1/courses/{id}/messages` → 404. 확인용 `probe_messages` 는 상태 코드만 로그에 남긴다.
+- LMS '메시지'는 못 가져온다: 2026-09-28 실측 `/learn/api/public/v1/courses/{id}/messages` → 400, `/learn/api/v1/courses/{id}/messages` → 404. 확인용 요청은 과목마다 두 번씩 헛되이 나가 1.12.69 에서 뺐다.
 - 첫 수집: 과목 15개, 공지 162건.
 
 ## 뒤로·앞으로 (2026-09-30)

@@ -10,6 +10,7 @@ IMAP 서버가 표준과 다른 응답을 보내 파이썬 imaplib이 실패하�
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import quopri
@@ -2718,6 +2719,7 @@ def reload_settings() -> tuple[int, int]:
 # 행사·식사 낱말이 있는 것만 본문을 받는다(11월 실측: 245통 중 97통, 밥 행사 31통 모두 잡힘). 읽기만 한다:
 # BODY.PEEK 이라 읽음 표시도 안 바뀐다. 하루 한 번, 이미 본 UID 는 건너뛴다.
 MEAL_SCAN_LOG = str(AUTOSAVER_DATA_ROOT / "meal_scan.json")
+EMAILS_SAVED_LOG = str(AUTOSAVER_DATA_ROOT / "emails_saved.json")  # 마지막으로 쓴 emails.json 의 도장 (_same_as_saved)
 MEAL_SCAN_HOURS = 20
 MEAL_SCAN_DAYS = 30
 MEAL_SCAN_BODIES = 120  # 한 번에 본문을 받는 최대 통수 (첫 훑기는 70통 남짓, 그 뒤로는 하루 열 통 안팎)
@@ -2829,6 +2831,31 @@ def scan_meal_mails(kept: list[dict], force: bool = False) -> dict:
     return {"ok": True, "found": len(found), "records": len(records), "bodies": len(parsed), "seconds": round(took, 1)}
 
 
+def _mails_digest(payload: dict) -> str:
+    """받은 시각만 뺀 메일 목록의 도장. 한 통씩 더해, 36MB 글 덩어리를 한꺼번에 만들지 않는다."""
+    digest = hashlib.sha1()
+    for key in ("interests", "briefing", "contacts"):
+        digest.update(json.dumps(payload.get(key), ensure_ascii=False).encode("utf-8", "replace"))
+    for mail in payload["emails"]:
+        digest.update(json.dumps(mail, ensure_ascii=False).encode("utf-8", "replace"))
+    return digest.hexdigest()
+
+
+def _same_as_saved(digest: str) -> bool:
+    """방금 저장해 둔 것과 똑같은지. 앱(읽음 표시·지우기)이 그 뒤로 파일을 고쳤으면 도장이 달라 False.
+
+    날이 바뀌면 같아도 한 번은 새로 쓴다: '며칠째 답장 안 함'·지난 행사 거르기처럼 날짜로 정해지는 것이 파일 도장을 보고 다시 계산된다.
+    """
+    try:
+        with open(EMAILS_SAVED_LOG, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        st = os.stat(EMAILS_LOG)
+        return (saved["digest"] == digest and saved["stamp"] == [st.st_mtime_ns, st.st_size]
+                and saved["day"] == datetime.now().strftime("%Y-%m-%d"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def refresh_emails(days: int | None = None, max_count: int | None = None) -> dict:
     emails = fetch_school_emails(days, max_count)
     interests = EMAIL_INTERESTS or "전공 탐색, 취업, 음악, 세미나"
@@ -2852,7 +2879,19 @@ def refresh_emails(days: int | None = None, max_count: int | None = None) -> dic
         "emails": emails,
     }
     os.makedirs(os.path.dirname(EMAILS_LOG), exist_ok=True)
-    atomic_write_json(EMAILS_LOG, payload, ensure_ascii=False, indent=2)
+    # 5분마다 도는 확인 대부분은 새 메일이 없다. 그때도 36MB 를 통째로 다시 쓰고(하루 10GB 남짓), 화면 서버가 그것을
+    # 다시 풀어 목록을 처음부터 만들었다(2026-12-15). 같으면 그대로 둔다. 확인한 때는 health.json 의 lastSuccess 가 갖는다.
+    digest = _mails_digest(payload)
+    if _same_as_saved(digest):
+        print("새로 바뀐 메일이 없습니다.")
+    else:
+        atomic_write_json(EMAILS_LOG, payload, ensure_ascii=False, indent=2)
+        try:
+            st = os.stat(EMAILS_LOG)
+            atomic_write_json(EMAILS_SAVED_LOG, {
+                "digest": digest, "stamp": [st.st_mtime_ns, st.st_size], "day": datetime.now().strftime("%Y-%m-%d")})
+        except OSError:
+            pass
     recommended = len([m for m in emails if m.get("score", 0) >= 6])
     print(f"저장 완료: 메일 {len(emails)}건, 추천 {recommended}건")
     # 메일 목록을 먼저 저장해 화면이 바로 바뀌게 한 뒤, 하루 한 번만 밥 행사를 30일치로 다시 훑는다

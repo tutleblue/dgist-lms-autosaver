@@ -407,7 +407,13 @@ async def login_lms(page, max_attempts=2):
         # SAML 이 몇 번 되튕긴 뒤 LMS 도메인으로 넘어온다
         said: list[str] = []
         try:
-            await page.wait_for_url(f"{LMS_URL}/**", timeout=45000)
+            # 실측(2026-12-15): 로그인은 1.2초에 끝나지만 LMS 로 넘어오지 않고 학교 서버의 응답 화면
+            # (…/saml2/idp/response)에 머문다. LMS 주소만 기다려 매번 45초를 다 썼다. 둘 중 하나면 끝난 것으로 보고,
+            # 정말 됐는지는 아래에서 LMS 에 직접 물어 확인한다.
+            await page.wait_for_url(
+                lambda url: str(url).startswith(f"{LMS_URL}/") or "/saml2/idp/response" in str(url),
+                timeout=45000, wait_until="commit",
+            )
         except Exception:
             # 주소가 안 바뀌어도 쿠키가 이미 섰을 수 있으니 아래 검증으로 판단한다.
             # 다만 아직 학교 로그인 화면이면 그 화면이 띄운 말을 남겨 둔다. 비밀번호가 틀렸는지, 학교 서버가 막았는지
@@ -416,17 +422,31 @@ async def login_lms(page, max_attempts=2):
 
         await page.goto(f"{LMS_URL}/ultra/institution-page", wait_until="domcontentloaded")
 
+        # 여기서 LMS → 학교 로그인 → LMS(/ultra) 로 한 번 더 돌아온다(1~2초). 도는 중에 API 를 부르면 그 답이 주는
+        # 비로그인 쿠키가 끼어들 수 있어, 돌아올 때까지 기다린 뒤 묻는다.
+        try:
+            await page.wait_for_url(lambda url: str(url).startswith(f"{LMS_URL}/ultra"), timeout=15000, wait_until="commit")
+        except Exception:
+            pass
+
         # 세션 쿠키는 화면이 다 그려진 뒤에 서기도 한다.
         # 완성될 때까지 API 로 직접 물어본다. (최대 40초)
         status = 0
-        for _ in range(20):
+        waited = 0.0
+        while waited < 40:
             check = await page.request.get(f"{LMS_URL}/learn/api/public/v1/users/me")
             status = check.status
             if status == 200:
                 print("로그인 완료!")
                 return
-            await asyncio.sleep(2)
+            pause = 0.4 if waited < 4 else 2  # 보통 1초 안팎이면 선다. 처음엔 촘촘히 본다
+            await asyncio.sleep(pause)
+            waited += pause
         print(f"로그인 검증 실패 (HTTP {status})")
+        if not said:
+            # 'There is not info. necessary to the SAML authentication' 은 로그인에 성공해도 늘 뜨는 창이라 까닭이 아니다
+            said = list(dict.fromkeys(a for a in alerts if a and "SAML authentication" not in a))[:2]
+            alerts.clear()
         if said:
             print(f"로그인 화면 메시지: {' / '.join(said)}")
             last_said = " / ".join(said)
@@ -563,6 +583,19 @@ async def fetch_deadlines(page, courses):
             if status != 403:
                 failed.append((course_id, course_name, f"HTTP {status}"))
             return
+        # 내 제출 상태는 과목마다 한 번에 받는다. 예전엔 과제마다 하나씩 물어 과제 104개면 요청이 104번이었다
+        # (실측 2026-12-15: 104건 모두 값이 같음). 이 주소가 안 되는 과목만 예전처럼 과제마다 묻는다.
+        grades = None
+        if any((col.get('grading') or {}).get('due') for col in columns):
+            try:
+                async with semaphore:
+                    rows, grade_status = await fetch_all_results(
+                        page, f"{LMS_URL}/learn/api/public/v2/courses/{course_id}/gradebook/users/me?limit=100"
+                    )
+                if grade_status == 200:
+                    grades = {row.get('columnId'): row for row in rows}
+            except Exception:
+                grades = None
         mine = []  # 이 과목이 끝까지 받아졌을 때만 items 에 넣는다 (중간에 끊기면 예전 것을 이어 쓴다)
         count = 0
         for col in columns:
@@ -582,12 +615,14 @@ async def fetch_deadlines(page, courses):
                 'myScore': None,
             }
             try:
-                resp = await page.request.get(
-                    f"{LMS_URL}/learn/api/public/v2/courses/{course_id}"
-                    f"/gradebook/columns/{col.get('id')}/users/me"
-                )
-                if resp.status == 200:
-                    attempt = await resp.json()
+                attempt = (grades or {}).get(col.get('id'))
+                if grades is None:
+                    resp = await page.request.get(
+                        f"{LMS_URL}/learn/api/public/v2/courses/{course_id}"
+                        f"/gradebook/columns/{col.get('id')}/users/me"
+                    )
+                    attempt = await resp.json() if resp.status == 200 else None
+                if attempt:
                     entry['myStatus'] = attempt.get('status') or None
                     entry['myScore'] = (attempt.get('displayGrade') or {}).get('score')
             except Exception as exc:
@@ -688,6 +723,9 @@ def _lms_person_name(user):
     return f"{given} {family}"
 
 
+STAFF_KEEP_HOURS = 24  # 교수·조교는 학기 초에 정해지면 거의 안 바뀐다. 마감 확인(1시간)마다 다시 묻지 않는다
+
+
 async def fetch_course_staff(page, courses):
     """과목마다 교수·조교 이름과 역할을 받아 course_staff.json 에 둔다.
 
@@ -704,9 +742,17 @@ async def fetch_course_staff(page, courses):
     if not isinstance(saved, dict):
         saved = {}
     got = 0
+
+    def fresh(cid):
+        try:
+            at = datetime.fromisoformat(str(saved[cid]["fetchedAt"]))
+            return timedelta(0) <= datetime.now() - at < timedelta(hours=STAFF_KEEP_HOURS)
+        except (KeyError, TypeError, ValueError):
+            return False
+
     for course in courses:
         cid = course.get("id")
-        if not cid:
+        if not cid or fresh(cid):
             continue
         try:
             resp = await page.request.get(
@@ -734,8 +780,9 @@ async def fetch_course_staff(page, courses):
             "fetchedAt": datetime.now().isoformat(timespec="seconds"),
         }
         got += 1
-    atomic_write_json(COURSE_STAFF_PATH, saved, ensure_ascii=False, indent=2)
-    print(f"과목 교수·조교 {got}과목 확인")
+    if got:
+        atomic_write_json(COURSE_STAFF_PATH, saved, ensure_ascii=False, indent=2)
+        print(f"과목 교수·조교 {got}과목 확인")
     return saved
 
 
@@ -838,7 +885,6 @@ async def crawl_course(page, course, downloaded_files, new_files, file_metadata,
                 page, course_id, course_name,
                 downloaded_files, new_files, file_metadata
             )
-            await probe_messages(page, course_id, course_name)
 
             save_downloaded_files(downloaded_files)
             save_file_metadata(file_metadata)
@@ -878,7 +924,6 @@ async def crawl_lms(fast=None):
     global _course_failures
     _course_failures = 0
     _announcements.clear()
-    _message_probe.clear()
 
     from browser_setup import ensure_browser, launch_lms_browser
 
@@ -922,10 +967,6 @@ async def crawl_lms(fast=None):
             save_announcements()
         except Exception as e:
             print(f"[공지] 저장 실패: {e}")
-        if _message_probe:
-            print("[메시지 API 확인] " + ", ".join(
-                f"{k} → {sorted(set(v))}" for k, v in _message_probe.items()
-            ))
 
         try:
             await fetch_deadlines(page, unique_courses)
@@ -962,8 +1003,6 @@ async def crawl_lms(fast=None):
 # 과목 공지 글. 예전에는 공지의 첨부 파일만 받고 글은 버려서, 앱의 '강의' 화면에서 공지를 볼 수 없었다.
 # 이번 수집에서 읽은 과목만 새로 쓰고(지난 학기처럼 403 인 과목은 예전 것 유지) course_announcements.json 에 둔다.
 _announcements = {}
-# LMS '메시지' 는 공개 API 에 없어 어떤 주소가 되는지 과목마다 상태 코드만 모아 본다 (글은 저장하지 않음)
-_message_probe = {}
 
 
 # 공지 HTML 을 평문으로 바꾸면 취소선이 사라져 '시험 범위에서 뺀 단원' 이 그대로 범위처럼 보였다(실제 공지).
@@ -1017,18 +1056,6 @@ def save_announcements():
         'courses': courses,
     }, ensure_ascii=False, indent=1)
     print(f"[공지] 과목 {len(_announcements)}개의 공지 {sum(len(v) for v in _announcements.values())}건 저장")
-
-
-async def probe_messages(page, course_id, course_name):
-    for url in (
-        f"{LMS_URL}/learn/api/public/v1/courses/{course_id}/messages",
-        f"{LMS_URL}/learn/api/v1/courses/{course_id}/messages",
-    ):
-        try:
-            resp = await page.request.get(url)
-            _message_probe.setdefault(url.split(course_id)[0] + '{id}' + url.split(course_id)[1], []).append(resp.status)
-        except Exception:
-            pass
 
 
 async def crawl_announcements(page, course_id, course_name, downloaded_files, new_files, file_metadata):
@@ -1148,8 +1175,10 @@ async def process_content(page, course_id, content, course_name, downloaded_file
                 order=tuple(order) + (position,)
             )
 
-    # 4) 하위 콘텐츠 재귀 (파일 단일 항목은 자식이 없으므로 제외)
-    if 'resource/x-bb-file' in content_type:
+    # 4) 하위 콘텐츠 재귀. 안에 든 것이 있으면 LMS 가 hasChildren 을 붙여 준다. 없는 것(문서·과제·링크)에 물으면
+    #    늘 400 이었다 (실측 2026-12-15: 항목 1,216개 가운데 예외 0). 폴더는 표시가 없어도 들어가 본다.
+    is_folder = 'resource/x-bb-folder' in content_type or 'resource/x-bb-lesson' in content_type
+    if not is_folder and not content.get('hasChildren'):
         return
     try:
         sub_contents, children_status = await fetch_all_results(

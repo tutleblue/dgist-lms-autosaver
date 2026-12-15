@@ -3153,6 +3153,32 @@ def _doctor_last(workspace: UserWorkspace) -> str:
         return ""
 
 
+# 화면 자료와 상관없는 기록. 이것이 바뀌었다고 화면을 다시 받지 않는다 (data_stamp)
+_STAMP_SKIP = {
+    "health.json", "boot_times.json", "alerts.json", "background_sync.json", "doctor_last.json", "oauth_pending.json",
+    "gcal_sync_state.json", "emails_saved.json", "notices.json", "shuttle.json", "academic_calendar.json",
+    "state.json", "session.json",  # portal/ 의 세션 살피기(15분마다). 모은 정보는 my_info.json
+}
+
+
+def data_stamp(workspace: UserWorkspace) -> str:
+    """화면이 보여 주는 자료 파일들의 도장(이름·고친 때·크기)과 오늘 날짜. 화면(pollLight)은 이것이 바뀌었을 때만 전부 다시 받는다.
+
+    예전에는 바뀐 것이 없어도 90초마다 12가지(메일 1.2MB 포함 1.8MB)를 다시 받았다. 공지·셔틀·학사일정은 화면이 따로 받는다.
+    """
+    rows = [datetime.now().strftime("%Y-%m-%d")]
+    for folder in (workspace.root, workspace.root / "portal"):
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".json") and entry.name not in _STAMP_SKIP:
+                        st = entry.stat()
+                        rows.append(f"{entry.name}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            continue
+    return hashlib.sha1("|".join(sorted(rows)).encode("utf-8")).hexdigest()[:16]
+
+
 def get_health(workspace: UserWorkspace) -> dict[str, Any]:
     """마지막 성공 시각과 최근 실패를 알려 준다 (조용한 실패 방지)."""
     data = read_json(workspace.health_path, {})
@@ -3163,6 +3189,7 @@ def get_health(workspace: UserWorkspace) -> dict[str, Any]:
         "lastFailure": data.get("lastFailure", {}),
         "consecutiveFailures": int(data.get("consecutiveFailures", 0) or 0),
         "outsideChanges": OUTSIDE_CHANGES["n"],
+        "dataStamp": data_stamp(workspace),
         "staleDays": None,
         "stale": False,
         "warning": "",
@@ -3366,7 +3393,15 @@ def classify_failure(logs: list[Any]) -> dict[str, str]:
     return {"category": category, "title": title, "hint": hint, "reason": reason}
 
 
-def record_task_result(
+_health_lock = threading.Lock()  # 메일과 자료 작업이 나란히 끝나면 서로의 기록을 옛 값으로 덮어쓸 수 있다
+
+
+def record_task_result(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    with _health_lock:
+        return _record_task_result(*args, **kwargs)
+
+
+def _record_task_result(
     workspace: UserWorkspace, kind: str, return_code: int, auth_failed: bool = False, auth_reason: str = "",
     reason: str = "", logs: list[Any] | None = None,
 ) -> dict[str, Any]:
@@ -6290,7 +6325,20 @@ def secret_read_problems(workspace: UserWorkspace) -> dict[str, str]:
     return out
 
 
-def run_process(workspace: UserWorkspace, kind: str, command: list[str] | None, extra_env: dict[str, str] | None = None, auto: bool = False) -> None:
+def run_process(workspace: UserWorkspace, kind: str, *args: Any, **kwargs: Any) -> None:
+    """작업 하나를 끝까지. 뒷정리(폴더 정리·내 컴퓨터 저장)까지 끝나야 finishing 을 내린다.
+
+    성공 시각은 뒷정리 뒤에 적힌다(실측 8초). 그 사이 '안 돌고 있음 + 성공 시각은 옛것' 이라, 30초마다 보는 자동 실행이
+    방금 끝난 동기화를 한 번 더 돌릴 수 있었다(2026-12-15). start_task 가 finishing 동안 자동 실행을 받지 않는다.
+    """
+    try:
+        _run_process(workspace, kind, *args, **kwargs)
+    finally:
+        with task_lock:
+            task_states.setdefault(task_key(workspace.user_id, kind), default_task_state())["finishing"] = False
+
+
+def _run_process(workspace: UserWorkspace, kind: str, command: list[str] | None, extra_env: dict[str, str] | None = None, auto: bool = False) -> None:
     key = task_key(workspace.user_id, kind)
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
@@ -6361,6 +6409,7 @@ def run_process(workspace: UserWorkspace, kind: str, command: list[str] | None, 
         task_state.update(
             {
                 "running": False,
+                "finishing": True,
                 "finishedAt": now_iso(),
                 "returnCode": return_code,
             }
@@ -6417,6 +6466,13 @@ def run_process(workspace: UserWorkspace, kind: str, command: list[str] | None, 
                 f"[알림] 실패 까닭: {info.get('title', '알 수 없음')} (이 작업 연속 {info.get('count', 1)}회). {info.get('hint', '')}",
             )
 
+    # 자료 동기화는 같은 로그인으로 마감도 함께 받는다. 예전엔 그것을 적지 않아, 동기화가 끝나자마자 마감 확인이 또 LMS 에
+    # 로그인했다. 마감까지 실제로 새로 적혔을 때만(도중에 실패하면 updatedAt 이 그대로다) 마감도 끝난 것으로 친다.
+    if kind == "sync" and return_code == 0:
+        got_at = str((read_json(workspace.root / "deadlines.json", {}) or {}).get("updatedAt") or "")
+        if got_at >= str(task_state.get("startedAt") or "9")[:19]:
+            record_task_result(workspace, "deadlines", 0)
+
     # 학기마다 한 번: 이번 학기 과목이 시간표에 없으면 LMS 과목으로 채운다 (동기화가 courses_state.json 을 새로 적은 뒤라야 안다)
     if kind in ("sync", "deadlines") and return_code == 0:
         try:
@@ -6444,7 +6500,9 @@ def auto_sync_calendar(workspace: UserWorkspace) -> None:
     """
     try:
         config = read_config(workspace)
+        state_path = workspace.root / "gcal_sync_state.json"
         if not config.get("GCAL_SYNC_ENABLED"):
+            state_path.unlink(missing_ok=True)  # 껐다 켜면 처음부터 다시 맞춘다
             return
         if not workspace.token_path.exists():
             append_log(workspace.user_id, "[캘린더] 구글 계정이 연결되지 않아 동기화를 건너뜁니다.")
@@ -6462,11 +6520,20 @@ def auto_sync_calendar(workspace: UserWorkspace) -> None:
         # 창고에서 '신청했어요' 한 행사는 따로 들어가 있으니 뺀다 (같은 행사가 두 번 찍히지 않게)
         skip = _meal_registered_mail_ids(workspace)
         emails = [m for m in get_emails(workspace).get("emails", []) if m.get("calendar") and str(m.get("id")) not in skip]
+        name = config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정")
+        # 메일 확인은 5분마다 돌지만 일정이 달라지는 일은 드물다. 예전엔 매번 일정마다 구글에 두 번씩 물었다.
+        # 보낼 일정이 지난번과 같으면 쉬고, 하루 한 번은 그래도 맞춘다(구글 쪽에서 지운 것이 다시 들어가게 — 예전과 같다)
+        account = str((read_json(workspace.token_path, {}) or {}).get("refresh_token") or "")
+        events = [calendar_sync._build_event(m) for m in emails if m.get("eventDate")]
+        signature = hashlib.sha1(json.dumps([account, name, events], ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+        last = read_json(state_path, {}) or {}
+        if last.get("signature") == signature and time.time() - float(last.get("at") or 0) < 24 * 3600:
+            return
         result = calendar_sync.sync_email_events(
-            emails,
-            calendar_name=config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정"),
-            token_path=str(workspace.token_path),
+            emails, calendar_name=name, token_path=str(workspace.token_path),
         )
+        if result.get("ok") and not result.get("skipped"):
+            atomic_write_text(state_path, json.dumps({"signature": signature, "at": time.time()}), encoding="utf-8")
         append_log(
             workspace.user_id,
             f"[캘린더] '{result.get('calendar')}' 동기화 완료 — {result.get('message')}",
@@ -6496,6 +6563,8 @@ def start_task(workspace: UserWorkspace, kind: str, sync_mode: str = "fast", aut
         return False, KEYCHAIN_WAIT_MESSAGE
     with task_lock:
         task_state = task_states.setdefault(task_key(workspace.user_id, kind), default_task_state())
+        if auto and task_state.get("finishing"):
+            return False, "방금 끝난 작업을 정리하는 중이에요."
         if task_state["running"]:
             if kind == "emails":
                 return False, "이미 메일을 가져오는 중이에요."

@@ -1,10 +1,12 @@
 # ===== 메인 실행 + 스케줄러 =====
 import asyncio
+import hashlib
+import json
 import time
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from runtime_config import (
-    SCHEDULE_TIME, DOWNLOAD_PATH, DRIVE_UPLOAD, FOLDER_LAYOUT, AUTOSAVER_DATA_ROOT, atomic_write_json,
+    SCHEDULE_TIME, SYNC_MODE, DOWNLOAD_PATH, DRIVE_UPLOAD, FOLDER_LAYOUT, AUTOSAVER_DATA_ROOT, atomic_write_json,
     course_upload_enabled, load_upload_selection,
 )
 from lms_crawler import crawl_lms, load_file_metadata, get_all_courses
@@ -26,6 +28,42 @@ def _save_drive_status(**fields):
         }, ensure_ascii=False, indent=2)
     except OSError:
         pass
+
+
+DRIVE_RECHECK_HOURS = 20  # 바뀐 것이 없어도 하루 한 번은 Drive 와 대조한다 (매일 도는 전체 동기화가 먼저 하는 것이 보통)
+
+
+def _drive_signature(targets, courses, selection):
+    """Drive 에 올릴 것이 달라졌는지 보는 도장: 구글 계정·정리 방식·과목 선택·파일(이름·자리·크기·고친 때).
+
+    앱 안 위치(stored)는 넣지 않는다. 받은 파일은 동기화가 끝난 뒤 '학기/과목' 폴더로 옮겨져, 넣으면 늘 바뀐 것으로 보인다.
+    """
+    try:
+        with open(drive_uploader.TOKEN_PATH, encoding="utf-8") as f:
+            account = str(json.load(f).get("refresh_token") or "")
+    except (OSError, ValueError, AttributeError):
+        account = ""
+    rows = [account, ROOT_FOLDER, FOLDER_LAYOUT, sorted(c for c in courses if course_upload_enabled(c, selection))]
+    for name, path, meta in sorted(targets, key=lambda t: t[0]):
+        if not course_upload_enabled(meta.get("course", "기타"), selection):
+            continue
+        st = os.stat(path)
+        rows.append([name, meta.get("course"), meta.get("folder_path"), meta.get("original_name"), st.st_size, st.st_mtime_ns])
+    return hashlib.sha1(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _drive_unchanged(signature):
+    """지난번에 실패 없이 모두 올렸고(도장이 같음) 그게 DRIVE_RECHECK_HOURS 안이면 True."""
+    try:
+        with open(DRIVE_STATUS_PATH, encoding="utf-8") as f:
+            last = json.load(f)
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(last["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return (last.get("state") == "ok" and last.get("signature") == signature
+            and timedelta(0) <= age < timedelta(hours=DRIVE_RECHECK_HOURS))
+
+
 from email_notifier import send_kakao_message
 
 async def run_job():
@@ -66,33 +104,7 @@ async def run_job():
     # 2. 파일 메타데이터 로드
     file_metadata = load_file_metadata()
 
-    # 3. 사용자가 선택한 과목만 Drive 폴더 생성 (파일 없어도)
-    upload_selection = load_upload_selection()
-    print("\n[Drive 과목 폴더 생성]")
-    all_courses = await get_all_courses()
-    # 여기서 난 오류(권한·공간·인터넷)가 동기화 전체를 '실패' 로 만들어 뒤따르는 폴더 정리·내 컴퓨터 저장까지 건너뛰지 않게,
-    # Drive 만 멈추고 까닭을 남긴다
-    try:
-        root_id = get_root_folder(service)
-        for course_name in all_courses:
-            if not course_upload_enabled(course_name, upload_selection):
-                continue
-            get_or_create_folder(service, drive_folder_name(course_name), root_id)
-    except Exception as exc:
-        message = explain_error(exc)
-        print(f"[Drive] 폴더를 만들지 못해 올리지 않았습니다: {message} ({exc})")
-        _save_drive_status(state="error", error=message)
-        _notify_new_files(new_files)
-        print("\n✅ 모든 작업 완료!")
-        return
-    print(f"Drive 폴더: 내 드라이브 / {ROOT_FOLDER}")
-
-    # 4. 로컬 파일 전체를 Drive에 동기화 (선택된 과목만)
-    print("\n[Drive 동기화 시작]")
-    uploaded_count = 0
-    skipped_count = 0
-    excluded_count = 0
-
+    # 3. 올릴 파일 모으기
     # 다운로드 경로가 개인 Downloads 폴더로 잡혀 있을 수 있다.
     # 폴더 안의 파일을 전부 훑으면 앱과 무관한 개인 파일(문서, 설치 파일,
     # 심지어 client_secret 같은 비밀키)까지 Drive로 올라간다.
@@ -120,6 +132,41 @@ async def run_job():
                 # 앱이 받은 기록이 없는 파일 = 사용자 개인 파일. 절대 올리지 않는다.
                 personal_count += 1
 
+    upload_selection = load_upload_selection()
+    all_courses = await get_all_courses()
+    signature = _drive_signature(targets, all_courses, upload_selection)
+    if SYNC_MODE != "full" and _drive_unchanged(signature):
+        # 실측(2026-12-15): 새 자료가 없어도 폴더마다 목록을 받아 440개를 대조하느라 3시간마다 23초씩 썼다.
+        # Drive 쪽에서 지워진 파일은 하루 한 번 전체 확인(아래)이 다시 올린다.
+        print("\n[Drive] 지난번에 올린 뒤로 바뀐 자료가 없어 건너뜁니다.")
+        _notify_new_files(new_files)
+        print("\n✅ 모든 작업 완료!")
+        return
+
+    # 4. 사용자가 선택한 과목만 Drive 폴더 생성 (파일 없어도)
+    print("\n[Drive 과목 폴더 생성]")
+    # 여기서 난 오류(권한·공간·인터넷)가 동기화 전체를 '실패' 로 만들어 뒤따르는 폴더 정리·내 컴퓨터 저장까지 건너뛰지 않게,
+    # Drive 만 멈추고 까닭을 남긴다
+    try:
+        root_id = get_root_folder(service)
+        for course_name in all_courses:
+            if not course_upload_enabled(course_name, upload_selection):
+                continue
+            get_or_create_folder(service, drive_folder_name(course_name), root_id)
+    except Exception as exc:
+        message = explain_error(exc)
+        print(f"[Drive] 폴더를 만들지 못해 올리지 않았습니다: {message} ({exc})")
+        _save_drive_status(state="error", error=message)
+        _notify_new_files(new_files)
+        print("\n✅ 모든 작업 완료!")
+        return
+    print(f"Drive 폴더: 내 드라이브 / {ROOT_FOLDER}")
+
+    # 5. 로컬 파일 전체를 Drive에 동기화 (선택된 과목만)
+    print("\n[Drive 동기화 시작]")
+    uploaded_count = 0
+    skipped_count = 0
+    excluded_count = 0
     updated_count = 0
     moved_count = 0  # 정리 방식(LMS 폴더 그대로 ↔ 과목 폴더에 모아서)을 바꿔 Drive 안에서 옮긴 것
     failed_count = 0
@@ -161,9 +208,10 @@ async def run_job():
     _save_drive_status(
         state="error" if failed_count else "ok", error=first_error if failed_count else "",
         uploaded=uploaded_count, updated=updated_count, exists=skipped_count, moved=moved_count, failed=failed_count,
+        signature="" if failed_count else signature,
     )
 
-    # 5. 이메일 알림
+    # 6. 이메일 알림
     _notify_new_files(new_files)
 
     print("\n✅ 모든 작업 완료!")

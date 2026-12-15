@@ -78,6 +78,10 @@ def explain_error(exc):
     low = text.lower()
     if 'insufficient' in low and ('scope' in low or 'permission' in low):
         return "Drive 권한이 없습니다. 설정 › 연결된 계정에서 구글을 다시 연결하고 Drive 칸에 체크해 주세요."
+    if 'project' in low and 'has been deleted' in low:
+        # 2026-12-15: 앱의 Google Cloud 프로젝트가 지워지자 로그인은 되는데 Drive·캘린더가 모두 이 403 을 줬다.
+        # 다시 로그인해도 낫지 않으므로 사용자에게 재연결을 시키지 않는다
+        return "구글 연결이 앱 쪽 문제로 멈췄습니다. 다시 로그인해도 낫지 않으니 앱 업데이트를 기다려 주세요."
     if 'storagequotaexceeded' in low.replace(' ', '') or 'quota has been exceeded' in low:
         return "구글 Drive 저장 공간이 가득 찼습니다."
     if status in (429,) or 'ratelimit' in low.replace(' ', '') or 'rate limit' in low:
