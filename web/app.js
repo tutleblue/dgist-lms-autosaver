@@ -623,7 +623,8 @@ function escapeHtml(text) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replace(/\x27/g, "&#39;"); // 과제 이름의 작은따옴표가 속성을 끊고 나왔다
 }
 
 function shortText(value, max = 46) {
@@ -1015,11 +1016,10 @@ function deadlineRow(item, hidden = false) {
     ? `<button type="button" class="text-button deadline-restore" data-restore-deadline="${key}">다시 보이기</button>`
     : `<button type="button" class="deadline-remove" data-remove-deadline="${key}" title="목록에서 지우기" aria-label="목록에서 지우기"><span class="icon" data-icon="trash"></span></button>`;
   // 미제출 과제는 LMS 제출 페이지로 바로 이동
+  const target = escapeHtml(JSON.stringify({ courseId: item.courseId, columnId: item.columnId || "", name: item.name || "" }));
   const submit =
     !hidden && !isSubmitted(item) && item.courseId
-      ? `<button type="button" class="deadline-submit" data-submit='${escapeHtml(
-          JSON.stringify({ courseId: item.courseId, columnId: item.columnId || "", name: item.name || "" }),
-        )}' title="LMS 제출 페이지 열기">제출하러 가기</button>`
+      ? `<button type="button" class="deadline-submit" data-submit="${target}" title="LMS 제출 페이지 열기">제출하러 가기</button>`
       : "";
   return `
     <div class="deadline-row">
@@ -1056,7 +1056,49 @@ function renderUpcoming() {
       '<div class="empty-state"><strong>다가오는 미제출 과제가 없습니다 🎉</strong><span>새로고침으로 최신 상태를 확인할 수 있어요.</span></div>';
     return;
   }
-  list.innerHTML = upcoming.map(deadlineRow).join("");
+  // map 에 함수를 그대로 넘기면 순번이 hidden 자리로 들어가 둘째 줄부터 숨긴 과제처럼 그려졌다 (1.12.55~71)
+  list.innerHTML = upcoming.map((item) => deadlineRow(item)).join("");
+  installIcons(list);
+  bindDeadlineActions(list);
+}
+
+/* 과제 줄의 단추(제출하러 가기·지우기·다시 보이기). 줄은 자주 다시 그려지니 목록에 리스너를 하나만 건다.
+   예전엔 마감 화면에만 걸려 있어 대시보드 '다가오는 마감' 에서는 눌러도 아무 일이 없었다(2026-12-23). */
+function bindDeadlineActions(list) {
+  if (list.dataset.actionsBound) return;
+  list.dataset.actionsBound = "1";
+  list.addEventListener("click", async (event) => {
+    const btn = event.target.closest("[data-submit], [data-remove-deadline], [data-restore-deadline]");
+    if (!btn) return;
+    event.stopPropagation();
+    if (event.detail > 1) return; // 지우면 다음 과제가 그 자리로 올라와, 두 번 누르면 둘 다 지워졌다
+    if (btn.dataset.removeDeadline !== undefined) {
+      if (await setDeadlinesHidden([btn.dataset.removeDeadline], true)) {
+        if (list.id === "deadlineList") showToast(tr("과제를 지웠어요. 아래 '숨긴 과제'에서 되돌릴 수 있어요."));
+        else showToast(tr("과제를 지웠어요. 과제 마감의 '숨긴 과제'에서 되돌릴 수 있어요."));
+      }
+    } else if (btn.dataset.restoreDeadline !== undefined) {
+      if (await setDeadlinesHidden([btn.dataset.restoreDeadline], false)) showToast(tr("과제를 다시 보이게 했어요."));
+    } else {
+      await openSubmitPage(btn.dataset.submit);
+    }
+  });
+}
+
+/* 제출 페이지 열기 (앱이 대신 제출하지는 않음) */
+async function openSubmitPage(json) {
+  try {
+    const info = JSON.parse(json);
+    const r = await api("/api/assignment/open", { method: "POST", body: json });
+    showToast(
+      r.opened
+        ? tr(`'${shortText(info.name, 22)}' 제출 페이지를 열었습니다. 파일 업로드와 제출은 LMS에서 직접 해 주세요.`)
+        : r.message,
+    );
+    if (!r.opened && r.url) openOutside(r.url);
+  } catch (error) {
+    showToast(humanError(error));
+  }
 }
 
 /* 다가오는 일정: 과제 마감은 바로 위 '다가오는 마감' 에 있으니 빼고, 7일 안의 세미나·학교 행사·학사일정·내 일정·
@@ -1180,17 +1222,36 @@ function renderDeadlineFilters() {
   select.value = labels.includes(current) ? current : "";
 }
 
+/* 7일 안 미제출·지난 미제출 수 (web_ui.deadline_counts 와 같은 셈) */
+function deadlineCounts(items) {
+  const now = Date.now();
+  const out = { upcoming7d: 0, overdueUnsubmitted: 0 };
+  (items || []).forEach((item) => {
+    const due = parseDue(item)?.getTime();
+    if (!due || isSubmitted(item)) return;
+    if (due < now) out.overdueUnsubmitted += 1;
+    else if (due - now < 7 * 86400000) out.upcoming7d += 1;
+  });
+  return out;
+}
+
 /* 과제를 숨기거나(지우기) 되돌린다. 서버(get_deadlines)도 숨긴 과제를 빼고 주므로 대시보드·달력·마감 알림에서도
    함께 빠진다. 화면은 다시 받지 않고 그 자리에서 목록을 옮겨 바로 다시 그린다. */
 async function setDeadlinesHidden(keys, hide) {
   const set = new Set(state.selection.hiddenDeadlines || []);
   keys.forEach((k) => (hide ? set.add(k) : set.delete(k)));
   const before = { selection: state.selection.hiddenDeadlines, items: state.deadlines.items, hiddenItems: state.deadlines.hiddenItems };
+  // 카드·옆 메뉴의 '7일 이내 미제출' 도 같이 바꾼다 (서버 숫자는 다음에 받을 때까지 옛것이다)
+  const redraw = () => {
+    if (state.status) state.status.deadlines = { ...state.status.deadlines, ...deadlineCounts(state.deadlines.items) };
+    renderAll();
+    setHeroGreeting();
+  };
   const all = [...(state.deadlines.items || []), ...(state.deadlines.hiddenItems || [])];
   state.selection.hiddenDeadlines = [...set];
   state.deadlines.items = all.filter((d) => !set.has(deadlineKey(d)));
   state.deadlines.hiddenItems = all.filter((d) => set.has(deadlineKey(d)));
-  renderAll();
+  redraw();
   try {
     await api("/api/selection", { method: "POST", body: JSON.stringify(state.selection) });
     return true;
@@ -1198,7 +1259,7 @@ async function setDeadlinesHidden(keys, hide) {
     state.selection.hiddenDeadlines = before.selection;
     state.deadlines.items = before.items;
     state.deadlines.hiddenItems = before.hiddenItems;
-    renderAll();
+    redraw();
     showToast(humanError(error));
     return false;
   }
@@ -1294,47 +1355,7 @@ function renderDeadlines() {
     }
   });
 
-  // 제출 페이지 열기 (앱이 대신 제출하지는 않음)
-  list.querySelectorAll("[data-submit]").forEach((btn) => {
-    btn.addEventListener("click", async (event) => {
-      event.stopPropagation();
-      let info;
-      try {
-        info = JSON.parse(btn.dataset.submit);
-      } catch (error) {
-        return;
-      }
-      try {
-        const r = await api("/api/assignment/open", { method: "POST", body: JSON.stringify(info) });
-        showToast(
-          r.opened
-            ? `'${shortText(info.name, 22)}' 제출 페이지를 열었습니다. 파일 업로드와 제출은 LMS에서 직접 해 주세요.`
-            : r.message,
-        );
-        if (!r.opened && r.url) openOutside(r.url);
-      } catch (error) {
-        showToast(error.message);
-      }
-    });
-  });
-
-  // 지우기·되돌리기는 줄마다 리스너를 달지 않고 목록에 하나만 (숨긴 과제는 펼칠 때 새로 그려진다)
-  if (!list.dataset.hideBound) {
-    list.dataset.hideBound = "1";
-    list.addEventListener("click", async (event) => {
-      const remove = event.target.closest("[data-remove-deadline]");
-      const restore = event.target.closest("[data-restore-deadline]");
-      if (!remove && !restore) return;
-      event.stopPropagation();
-      if (remove) {
-        if (await setDeadlinesHidden([remove.dataset.removeDeadline], true)) {
-          showToast(tr("과제를 지웠어요. 아래 '숨긴 과제'에서 되돌릴 수 있어요."));
-        }
-      } else if (await setDeadlinesHidden([restore.dataset.restoreDeadline], false)) {
-        showToast(tr("과제를 다시 보이게 했어요."));
-      }
-    });
-  }
+  bindDeadlineActions(list);
 
   $("#restoreAllDeadlines")?.addEventListener("click", async (event) => {
     // 펼치기·접기로 넘어가지 않게
@@ -1453,11 +1474,26 @@ function mailCourseIndex() {
   return list;
 }
 
+/* 메일의 받는 사람(to)·참조(cc) [{name, email}]. 1.12.71 까지 받아 둔 메일은 다음 메일 확인 때 채워진다 */
+function mailPeople(mail, field = "to") {
+  if (Array.isArray(mail[field])) return mail[field].filter((p) => p?.email);
+  return field === "to" && mail.toEmail ? [{ name: mail.toName === mail.toEmail ? "" : mail.toName || "", email: mail.toEmail }] : [];
+}
+
+/* 보낸 메일의 받는 사람 한 줄: '이름', 여럿이면 '이름 외 2명' */
+function mailToLabel(mail, max = 60) {
+  const more = mailPeople(mail).length - 1;
+  const name = shortText(mail.toName || mail.toEmail, max);
+  if (more < 1) return name;
+  // 번역표에 넣으면 '홍길동 외 3명' 같은 메일 제목까지 바뀐다
+  return I18N.lang === "en" ? `${name} +${more}` : `${name} 외 ${more}명`;
+}
+
 function emailMatchesQuery(mail) {
   const raw = `${state.query} ${state.emailQuery || ""}`.trim();
   if (!raw) return true;
   const haystack = searchNorm(
-    `${mail.subject} ${mail.summary || ""} ${mail.fromName} ${mail.fromEmail} ${mail.toName || ""} ${mail.toEmail || ""} ${mail.snippet} ${mail.category}`,
+    `${mail.subject} ${mail.summary || ""} ${mail.fromName} ${mail.fromEmail} ${[...mailPeople(mail), ...mailPeople(mail, "cc")].map((p) => `${p.name} ${p.email}`).join(" ")} ${mail.snippet} ${mail.category}`,
   );
   const whole = searchNorm(raw);
   if (haystack.includes(whole)) return true;
@@ -1465,8 +1501,8 @@ function emailMatchesQuery(mail) {
   if (whole.length >= 2) {
     const courses = mailCourseIndex().filter((c) => c.names.some((n) => n.includes(whole)));
     if (courses.length) {
-      const people = [mail.fromEmail, mail.toEmail, ...(mail.to || []), ...(mail.cc || [])]
-        .map((e) => String(e?.email || e || "").toLowerCase())
+      const people = [mail.fromEmail, ...[...mailPeople(mail), ...mailPeople(mail, "cc")].map((p) => p.email)]
+        .map((e) => String(e || "").toLowerCase())
         .filter(Boolean);
       if (courses.some((c) => c.names.some((n) => haystack.includes(n)) || people.some((e) => c.emails.has(e)))) return true;
     }
@@ -1743,7 +1779,7 @@ function openEmailDetail(mail) {
   const outgoing = (mail.folder === "sent" || mail.folder === "draft") && (mail.toName || mail.toEmail);
   const sender = outgoing ? mail.toName || mail.toEmail : mail.fromName || mail.fromEmail || "";
   const senderAddr = outgoing ? mail.toEmail || "" : mail.fromEmail || "";
-  $("#readSender").textContent = outgoing ? `받는 사람 · ${sender}` : sender;
+  $("#readSender").textContent = outgoing ? `받는 사람 · ${mailToLabel(mail)}` : sender;
   // 이름이 곧 주소면 두 번 쓰지 않는다
   $("#readAddress").textContent = sender === senderAddr ? "" : senderAddr;
   // 이번 학기에 무슨 과목 몇 분반을 맡은 분인지 (개설강좌 담당교수 + 내 과목 조교)
@@ -2033,10 +2069,9 @@ async function resumeDraft(mail) {
   }
   if (!draft) {
     await ensureMailBody(mail).catch(() => {});
-    const to = mail.toEmail ? (mail.toName ? `${mail.toName} <${mail.toEmail}>` : mail.toEmail) : "";
     draft = {
-      to,
-      cc: "",
+      to: mailPeople(mail).map(formatRecipient).join(", "),
+      cc: mailPeople(mail, "cc").map(formatRecipient).join(", "),
       bcc: "",
       subject: mail.subject === "(제목 없음)" ? "" : mail.subject || "",
       body: mail.bodyHtml || escapeHtml(mail.body || "").replace(/\n/g, "<br>"),
@@ -2357,7 +2392,8 @@ function mailContacts() {
   });
   emails.forEach((m) => {
     put(m.fromName, m.fromEmail, 0);
-    put(m.toName, m.toEmail, 0);
+    if (m.folder === "sent") [...mailPeople(m), ...mailPeople(m, "cc")].forEach((p) => put(p.name, p.email, 0));
+    else put(m.toName, m.toEmail, 0);
   });
   mailContacts.key = key;
   mailContacts.list = [...byEmail.values()];
@@ -2427,7 +2463,8 @@ function parseRecipients(text) {
 }
 
 function formatRecipient(r) {
-  const name = String(r.name || "").replace(/"/g, "'");
+  // 꺾쇠·줄바꿈이 남으면 다시 읽을 때 주소가 깨진다
+  const name = String(r.name || "").replace(/"/g, "'").replace(/[\x00-\x1f\x7f]+/g, " ").replace(/[<>\\]/g, "").trim();
   return name ? `"${name}" <${r.email}>` : r.email;
 }
 
@@ -2524,7 +2561,7 @@ function setupRecipientChips() {
         RCPT[field].splice(Number(x.dataset.x), 1);
         write();
         paint();
-        entry.focus();
+        entry.focus({ preventScroll: true }); // 칸이 맨 아래로 튀면 이어서 누를 때 엉뚱한 사람을 뺀다
         return;
       }
       if (!event.target.closest(".rcpt-chip")) entry.focus();
@@ -2918,9 +2955,9 @@ function bindAddressPicker() {
     const target = dialog.dataset.target || "to";
     const input = document.querySelector(`#composeForm [name="${target}"]`);
     if (input && chosen.size) {
-      const before = input.value.trim();
-      const joined = [...chosen].join(", ");
-      input.value = before ? `${before.replace(/,\s*$/, "")}, ${joined}, ` : `${joined}, `;
+      // 칸 값을 통째로 다시 넣으면 'AI 가 넣은 사람' 표시(r.ai)가 사라진다. 고른 사람만 더한다
+      const box = input.parentElement.querySelector(".rcpt-box");
+      parseRecipients([...chosen].join(", ")).forEach((r) => box.rcptAdd(r));
     }
     chosen.clear();
     $("#pickerCount").textContent = "";
@@ -3460,21 +3497,33 @@ async function replyToCurrentEmail(all = false) {
   await ensureMailBody(mail);
   const subject = /^\s*re\s*:/i.test(mail.subject) ? mail.subject : `Re: ${mail.subject}`;
 
-  // 전체 답장: 원래 받는 사람들도 참조에 넣는다. 단 내 주소는 뺀다.
-  // 내가 보낸 메일에 답하면 나에게가 아니라 그때 받은 사람에게 (여러 명이면 주소를 모르니 비워 둔다)
-  const sent = mail.folder === "sent";
-  let cc = "";
-  if (all === true && !sent) {
-    const me = (state.config?.schoolEmail || "").toLowerCase();
-    cc = String(mail.toEmail || "")
-      .split(/[,;]+/)
-      .map((a) => a.trim())
-      .filter((a) => a && a.toLowerCase() !== me && a.toLowerCase() !== (mail.fromEmail || "").toLowerCase())
-      .join(", ");
+  // 메일을 연 뒤에 받는 사람이 채워졌을 수 있어 지금 목록의 것을 본다
+  const latest = (state.emails.emails || []).find((m) => m.id === mail.id) || mail;
+  const me = (state.config?.schoolEmail || "").toLowerCase();
+  const seen = new Set([me]);
+  const pick = (people) =>
+    people.filter((p) => {
+      const key = p.email.toLowerCase();
+      return !seen.has(key) && seen.add(key);
+    });
+  // 내가 보낸 메일에 답하면 나에게가 아니라 그때 받은 사람 모두에게 (나에게만 보낸 메일이면 나에게).
+  // 휴지통으로 옮긴 것이나 나에게도 온 사본도 내가 보낸 메일이다
+  const sent = mail.folder === "sent" || (me && String(mail.fromEmail || "").toLowerCase() === me);
+  let to = mail.fromEmail || "";
+  if (sent) {
+    const people = pick(mailPeople(latest));
+    to = (people.length ? people : mailPeople(latest)).map(formatRecipient).join(", ");
+  } else {
+    seen.add(to.toLowerCase());
+  }
+  // 전체 답장: 함께 받은 사람과 참조도 참조에 넣는다 (나·보낸 사람·겹치는 주소는 뺀다)
+  const cc = all === true ? pick([...mailPeople(latest), ...mailPeople(latest, "cc")]).map(formatRecipient).join(", ") : "";
+  if (!Array.isArray(latest.cc) && (all === true || sent)) {
+    showToast("받는 사람을 다 확인하지 못했어요. 메일을 새로고침한 뒤 다시 답장하거나 주소를 확인해 주세요.");
   }
 
   openCompose({
-    to: sent ? mail.toEmail || "" : mail.fromEmail,
+    to,
     cc,
     subject,
     html: `<br>${replyQuoteHtml(mail)}`, // 쓸 줄 하나 + 인용(인용 위 여백은 인용 칸이 가진다)
@@ -3985,7 +4034,7 @@ function emailListRow(mail) {
           ${mail.authCode ? authCodeChipHtml(mail) : ""}
           <span class="list-from">${
             (mail.folder === "sent" || mail.folder === "draft") && (mail.toName || mail.toEmail)
-              ? `→ ${escapeHtml(shortText(mail.toName || mail.toEmail, 22))}`
+              ? `→ ${escapeHtml(mailToLabel(mail, 22))}`
               : escapeHtml(shortText(mail.fromName || mail.fromEmail, 24))
           }</span>
           ${mail.folder === "sent" || mail.folder === "draft" ? "" : coursePersonTagHtml(mail.fromEmail)}
@@ -5637,7 +5686,7 @@ const courseStateSig = (s) => (s.courseState?.current || []).map((c) => `${c.id}
 const RENDER_PARTS = [
   { key: "status", render: renderStatus,
     of: (s) => sig(s.status?.lastRun, s.status?.running, listSig(s.status?.courses), s.status?.driveResult?.at,
-      s.status?.googleOAuth?.driveGranted, courseStateSig(s)) },
+      s.status?.googleOAuth?.driveGranted, courseStateSig(s), s.status?.deadlines?.upcoming7d, s.status?.deadlines?.overdueUnsubmitted) },
   { key: "upcoming", views: ["dashboard"], render: renderUpcoming,
     of: (s) => sig(s.deadlines?.updatedAt, (s.deadlines?.items || []).length, (s.selection?.hiddenDeadlines || []).length) },
   { key: "events", views: ["dashboard"], render: renderEvents,
@@ -6424,7 +6473,7 @@ function mailPlainText(mail) {
 function linkifyText(text) {
   // 먼저 이스케이프하고 주소만 링크로 감싼다 (본문 HTML은 쓰지 않는다)
   return escapeHtml(text).replace(
-    /https?:\/\/[^\s<>"')\]]+/g,
+    /https?:\/\/(?:(?!&(?:#39|quot|lt|gt);)[^\s<>"')\]])+/g, // 따옴표·꺾쇠는 이미 &#39; 꼴이라 그 앞에서 끊는다
     (url) => `<a href="${url}" data-open-link="${url}">${url}</a>`,
   );
 }
@@ -18282,7 +18331,9 @@ async function loadMailFlow(force = false) {
     paintFlowBar();
     return;
   }
-  const to = String(form.elements.to.value || "").split(",")[0].trim();
+  const typed = String(form.elements.to.value || "");
+  const first = parseRecipients(typed)[0]; // 쉼표로 자르면 이름 속 쉼표에서 끊긴다
+  const to = first ? formatRecipient(first) : typed.split(",")[0].trim();
   if (flow.key && flow.key.split("|")[0] !== to) flow.course = 0;
   const key = `${to}|${flow.course}`;
   if (!force && flow.data && flow.key === key) return;
@@ -18681,6 +18732,7 @@ async function runAiContinue() {
   const seq = ++aiJob.seq;
   Object.assign(aiJob, { box, typing: false, text: "", prompt: raw.trim(), keep: null, undoable: true });
   const form = $("#composeForm");
+  const asked = mailHeadsNow();
   try {
     const res = await api("/api/ai/revise", {
       method: "POST",
@@ -18689,6 +18741,7 @@ async function runAiContinue() {
         body: `${before.slice(-6000)}${AI_MARK}${after.slice(0, 4000)}`,
         to: form?.elements.to.value || "",
         cc: form?.elements.cc.value || "",
+        ai: aiRecipients(),
         subject: form?.elements.subject.value || "",
         quote: quoteText().slice(0, 4000),
         noAsk: true,
@@ -18722,7 +18775,7 @@ async function runAiContinue() {
     } else {
       throw new Error("AI 답을 읽지 못했어요. 다시 눌러 주세요.");
     }
-    applyMailHeads(mail);
+    applyMailHeads(mail, asked);
   } catch (error) {
     if (seq !== aiJob.seq) return;
     cancelAiContinue();
@@ -19271,7 +19324,7 @@ function paintAiModelButton() {
    - 메일이 채워진 뒤의 말 → /api/ai/revise: 지시대로 고친 본문(+바뀐 받는 사람·제목)을 바뀐 데만 타자 치듯 넣는다.
    - 보내기는 언제나 사람이 누른다. 옆 창은 메일 칸만 채운다.
    - 메일 내용은 부탁할 때만 고른 AI 로 간다(자동으로 돌지 않는다). */
-const mailAi = { open: false, msgs: [], request: "", answers: [], round: 0, ask: null, busy: false, seq: 0, drafted: false,
+const mailAi = { shown: new Set(), open: false, msgs: [], request: "", answers: [], round: 0, ask: null, busy: false, seq: 0, drafted: false,
   reviseText: "", reviseAnswers: [], started: 0, tick: 0 };
 const MAIL_AI_KEY = "daling.mailAi.open";
 // 본문에 이미 글이 있을 때 이런 말이면 '새로 쓰기' 가 아니라 '고치기'
@@ -19370,18 +19423,56 @@ function replaceMyPart(body) {
 }
 
 // 받는 사람·참조·제목 칸 (값을 넣으면 칩이 다시 그려지고, input 을 쏘면 자동 저장·흐름 줄이 따라온다)
-function applyMailHeads(mail) {
+const rcptKey = (r) => String(r.email || "").toLowerCase();
+
+// 부탁을 보낼 때 칸에 있던 사람 (답을 기다리는 동안 학생이 고친 것을 알아보려고)
+function mailHeadsNow() {
+  return { to: new Set(RCPT.to.map(rcptKey)), cc: new Set(RCPT.cc.map(rcptKey)) };
+}
+
+// AI 가 넣은 사람의 주소. 서버는 학생·답장이 넣은 참조만 지킨다(web_ui._mail_ai_keep)
+function aiRecipients() {
+  return [...RCPT.to, ...RCPT.cc].filter((r) => r.ai).map(rcptKey);
+}
+
+// 되묻는 동안 학생이 칸에서 뺀 사람. 막지는 않고 AI 에게 알려만 준다(답에서 다시 골랐을 수도 있다)
+function droppedRecipients() {
+  const here = new Set([...RCPT.to, ...RCPT.cc].map(rcptKey));
+  return [...mailAi.shown].filter((k) => !here.has(k));
+}
+
+/* AI 가 정한 받는 사람·참조·제목을 칸에 넣는다. asked: 부탁을 보낼 때의 mailHeadsNow().
+   기다리는 동안 학생이 뺀 사람은 되살리지 않고 더한 사람은 지킨다. AI 가 새로 넣은 사람에는 표시(ai)를 해 둔다
+   (칸 값을 다시 넣으면 표시도 사라진다). */
+function applyMailHeads(mail, asked) {
   const form = $("#composeForm");
   if (!form || !mail) return false;
   let changed = false;
   [["to", mail.to], ["cc", mail.cc]].forEach(([field, list]) => {
     if (!Array.isArray(list)) return;
-    if (field === "to" && !list.length) return; // 받는 사람을 비우지는 않는다
-    const value = list.map((p) => p.address || p.email).join(", ");
-    if (form.elements[field].value === value) return;
-    form.elements[field].value = value;
+    const now = RCPT[field];
+    const here = new Set(now.map(rcptKey));
+    const own = new Set(now.filter((r) => !r.ai).map(rcptKey));
+    const picked = new Set(list.map(rcptKey));
+    const value = [
+      ...list.filter((p) => here.has(rcptKey(p)) || !asked[field].has(rcptKey(p))).map((p) => p.address || p.email),
+      ...now.filter((r) => !asked[field].has(rcptKey(r)) && !picked.has(rcptKey(r))).map(formatRecipient),
+    ];
+    // 기다리는 동안 더한 사람이 두 칸에 겹치면 받는 사람 칸에만 둔다
+    const kept = field === "cc" ? value.filter((v) => !parseRecipients(v).some((r) => RCPT.to.some((t) => rcptKey(t) === rcptKey(r)))) : value;
+    const people = kept.join(", ");
+    if (form.elements[field].value === people) return;
+    form.elements[field].value = people;
+    RCPT[field].forEach((r) => {
+      r.ai = !own.has(rcptKey(r));
+    });
     form.elements[field].dispatchEvent(new Event("input", { bubbles: true }));
     changed = true;
+  });
+  // 옆 창의 다 썼다는 카드는 AI 의 답이 아니라 실제 칸을 보여 준다
+  ["to", "cc"].forEach((field) => {
+    const list = mail[field];
+    if (Array.isArray(list)) mail[field] = RCPT[field].map((r) => list.find((p) => rcptKey(p) === rcptKey(r)) || { name: r.name, email: r.email });
   });
   if (typeof mail.subject === "string" && mail.subject && form.elements.subject.value !== mail.subject) {
     form.elements.subject.value = mail.subject;
@@ -19422,6 +19513,7 @@ function setMailAiOpen(open, { remember = true, focus = false } = {}) {
 }
 
 function resetMailAi() {
+  mailAi.shown = new Set();
   mailAi.seq += 1;
   window.clearInterval(mailAi.tick);
   Object.assign(mailAi, { msgs: [], request: "", answers: [], round: 0, ask: null, busy: false, drafted: false,
@@ -19674,6 +19766,7 @@ async function mailAiSubmit(raw) {
   // 새로 쓰기: 본문에 이미 쓴 글·제목은 runMailAiCompose 가 current 로 함께 넘긴다(그 뜻을 살려 쓴다).
   // 다 쓴 뒤에는 그 글 자리에 메일이 들어간다
   mailAi.request = text;
+  mailAi.shown = new Set();
   mailAi.answers = [];
   mailAi.round = 0;
   runMailAiCompose();
@@ -19707,6 +19800,8 @@ async function runMailAiCompose() {
   const seq = ++mailAi.seq;
   const think = startMailAiBusy("compose");
   const form = $("#composeForm");
+  const asked = mailHeadsNow();
+  [...asked.to, ...asked.cc].forEach((k) => mailAi.shown.add(k));
   try {
     const res = await api("/api/ai/compose", {
       method: "POST",
@@ -19715,7 +19810,10 @@ async function runMailAiCompose() {
         answers: mailAi.answers,
         round: mailAi.round,
         // 학생이 이미 쓴 제목·본문(답장 원문 앞까지)과 답장하는 원문 — AI 가 그 뜻·맥락을 살려 쓴다
-        current: { to: form.elements.to.value, cc: form.elements.cc.value, subject: form.elements.subject.value, body: myPartText().slice(0, 3000) },
+        current: {
+          to: form.elements.to.value, cc: form.elements.cc.value, ai: aiRecipients(), dropped: droppedRecipients(),
+          subject: form.elements.subject.value, body: myPartText().slice(0, 3000),
+        },
         quote: quoteText().slice(0, 4000),
       }),
     });
@@ -19723,12 +19821,16 @@ async function runMailAiCompose() {
     stopMailAiBusy(think);
     if (res.ask?.length) {
       // 받는 사람은 이미 정했으면 먼저 넣어 둔다 (답을 고르는 동안 누구에게 가는지 보이게)
-      applyMailHeads({ to: res.to, cc: res.to?.length ? res.cc : undefined });
+      const before = [...RCPT.to, ...RCPT.cc].map(rcptKey);
+      applyMailHeads({ to: res.to, cc: res.cc }, asked);
+      const here = aiRecipients();
+      before.forEach((k) => mailAi.shown.delete(k)); // AI 가 스스로 바꾼 사람은 학생이 뺀 것이 아니다
+      here.forEach((k) => mailAi.shown.add(k));
       mailAi.round += 1;
       pushMailAiAsk("compose", res.ask);
     } else {
       const mail = res.mail || {};
-      applyMailHeads(mail);
+      applyMailHeads(mail, asked);
       replaceMyPart(mail.body);
       mailAi.drafted = true;
       mailAi.msgs.push({ kind: "done", mail, note: res.note, engine: res.engine, seconds: res.seconds });
@@ -19756,6 +19858,7 @@ async function runMailAiRevise() {
   const seq = ++mailAi.seq;
   const think = startMailAiBusy("revise");
   const form = $("#composeForm");
+  const asked = mailHeadsNow();
   const answers = mailAi.reviseAnswers;
   const instruction = answers.length
     ? `${mailAi.reviseText}\n\n[물어본 것에 대한 학생의 답]\n${answers.map((a) => `- ${a.q} → ${a.a}`).join("\n")}\n(더 묻지 말고 고쳐 주세요. 모르는 것은 [ ])`
@@ -19768,6 +19871,7 @@ async function runMailAiRevise() {
         body: myPartText(),
         to: form.elements.to.value,
         cc: form.elements.cc.value,
+        ai: aiRecipients(),
         subject: form.elements.subject.value,
         quote: quoteText().slice(0, 4000), // 답장이면 원문을 보고 고친다(묻는 말에 맞게)
         noAsk: answers.length > 0,
@@ -19779,7 +19883,7 @@ async function runMailAiRevise() {
       pushMailAiAsk("revise", res.ask);
     } else {
       const mail = res.mail || {};
-      const heads = applyMailHeads(mail);
+      const heads = applyMailHeads(mail, asked);
       const body = typeof mail.body === "string" ? replaceMyPart(mail.body) : false;
       mailAi.drafted = true;
       if (!body && !heads && !mail.subject) mailAi.msgs.push({ kind: "error", text: tr("바뀐 곳이 없어요. 조금 다르게 말해 주세요.") });

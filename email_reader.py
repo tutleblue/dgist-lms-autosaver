@@ -23,7 +23,7 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from email.header import decode_header
-from email.utils import parseaddr, parsedate_to_datetime
+from email.utils import formataddr, getaddresses, parseaddr, parsedate_to_datetime
 
 from runtime_config import (
     atomic_write_json,
@@ -364,7 +364,7 @@ class MiniIMAP:
         """
         status, lines = self.cmd(
             f"UID FETCH {msg_id} (FLAGS "
-            f"BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO)] "
+            f"BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO)] "
             f"BODYSTRUCTURE)"
         )
         headers = b""
@@ -1006,12 +1006,81 @@ def attachment_parts(parts: list[dict]) -> list[dict]:
     return out
 
 
+def read_people(value: str) -> list[dict]:
+    """머리말의 받는 사람·참조 → [{name, email}].
+
+    예전엔 parseaddr 로 읽었는데, 주소가 둘 이상이면 파이썬이 빈 값을 준다. 그래서 여럿이 받은 메일은 받는 사람이
+    통째로 비었고, 참조는 받지도 않아 '전체 답장' 이 보낸 사람에게만 갔다(2026-12-23 실측: 998통 중 참조가 있는
+    메일 36통, 여럿이 받은 메일 2통. 받는 사람이 빈 나머지는 모두 숨은 참조거나 칸이 없는 메일). 이름은 주소를 나눈 뒤에
+    푼다 — 먼저 풀면 '김, 박' 같은 이름 속 쉼표에서 주소가 갈라진다.
+    파이썬은 한 곳만 어긋나도(끝의 쉼표, 따옴표 없는 괄호) 모두 버리므로, 비면 다 푼 글에서 주소를 하나씩 찾는다.
+    """
+    def read(text: str) -> list[dict]:
+        out = []
+        for name, addr in getaddresses([text]):
+            addr = addr.strip()
+            if "@" not in addr:
+                continue  # 'undisclosed-recipients:;' (모두 숨은 참조)
+            name = _one_line(decode_mime_words(name))
+            out.append({"name": "" if name.lower() == addr.lower() else name, "email": addr})
+        return out
+
+    def scan(text: str) -> list[dict]:
+        found: dict[str, dict] = {}
+        for m in re.finditer(r"([^<>,;]*)<\s*([^<>\s,;]+@[^<>\s,;]+)\s*>|([\w.+-]+@[\w-]+(?:\.[\w-]+)+)", text):
+            name = "" if m[3] or re.search(r"[()\[\]@]", m[1]) else m[1].strip(" \"'")
+            addr = m[3] or m[2]
+            found.setdefault(addr.lower(), {"name": name, "email": addr})
+        return list(found.values())
+
+    value = _one_line(str(value or ""))
+    # 규격과 달리 세미콜론으로 나눈 메일도 있다
+    return read(value) or read(value.replace(";", ",")) or scan(_one_line(decode_mime_words(value)))
+
+
+def _one_line(text: str) -> str:
+    """줄바꿈 같은 제어 문자를 빈칸으로. 인코딩된 이름에 줄바꿈이 숨어 있으면 답장할 때 참조가 통째로 빠졌다."""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", text).strip()
+
+
+def recipient_fields(headers: dict[str, str]) -> dict:
+    """메일에 적어 두는 받는 사람 칸. toName/toEmail 은 첫 사람(목록·검색용), 모두는 to·cc 에."""
+    to, cc = read_people(headers.get("to", "")), read_people(headers.get("cc", ""))
+    first = to[0] if to else {"name": "", "email": ""}
+    return {"toName": first["name"] or first["email"], "toEmail": first["email"], "to": to, "cc": cc}
+
+
+def sender_fields(headers: dict[str, str]) -> dict:
+    """보낸 사람. 이름에 쉼표·대괄호가 있으면 parseaddr 가 주소까지 버리므로 그때는 주소부터 나눠 읽는다."""
+    value = headers.get("from", "")
+    name, email = parseaddr(decode_mime_words(value))
+    if "@" not in email:
+        people = read_people(value)
+        if people:
+            name, email = people[0]["name"], people[0]["email"]
+    return {"fromName": name or email, "fromEmail": email}
+
+
+def mail_people(mail: dict, field: str = "to") -> list[tuple[str, str]]:
+    """저장된 메일의 받는 사람(to)·참조(cc) [(이름, 주소)]. 아직 모두 읽지 못한 예전 메일은 toEmail 하나로."""
+    people = mail.get(field)
+    if isinstance(people, list):
+        return [(str(p.get("name") or ""), str(p["email"])) for p in people if isinstance(p, dict) and p.get("email")]
+    if field != "to" or not mail.get("toEmail"):
+        return []
+    name, addr = str(mail.get("toName") or ""), str(mail["toEmail"])
+    return [("" if name == addr else name, addr)]
+
+
 def _parse_one_message(client, msg_id: int, folder_key: str) -> dict | None:
     fetched = client.fetch_message(msg_id)
+    if not fetched["headers"]:
+        # 폴더가 안 열렸거나 서버가 거절한 것. 그대로 만들면 '(제목 없음)' 빈 메일이 저장돼 다시 받지도 않는다
+        raise RuntimeError("서버가 머리말을 주지 않았습니다")
     headers = parse_headers(fetched["headers"])
     seen = fetched["seen"]
-    from_name, from_email = parseaddr(decode_mime_words(headers.get("from", "")))
-    to_name, to_email = parseaddr(decode_mime_words(headers.get("to", "")))
+    sender = sender_fields(headers)
+    from_name, from_email = sender["fromName"], sender["fromEmail"]
     date_iso = ""
     try:
         date_iso = parsedate_to_datetime(headers.get("date", "")).isoformat()
@@ -1059,8 +1128,7 @@ def _parse_one_message(client, msg_id: int, folder_key: str) -> dict | None:
         "subject": decode_mime_words(headers.get("subject", "(제목 없음)")),
         "fromName": from_name or from_email,
         "fromEmail": from_email,
-        "toName": to_name or to_email,
-        "toEmail": to_email,
+        **recipient_fields(headers),
         "date": date_iso,
         "isReply": bool(headers.get("in-reply-to")),
         "unread": not seen,
@@ -1433,7 +1501,7 @@ def build_contacts(emails: list[dict]) -> list[dict]:
     for mail in emails:
         pairs = [(mail.get("fromName"), mail.get("fromEmail"))]
         if mail.get("folder") == "sent":
-            pairs.append((mail.get("toName"), mail.get("toEmail")))
+            pairs += mail_people(mail, "to") + mail_people(mail, "cc")
         for name, addr in pairs:
             addr = (addr or "").strip().lower()
             if not addr or "@" not in addr:
@@ -1487,6 +1555,57 @@ def fetch_school_emails(days: int | None = None, max_count: int | None = None) -
             return _fetch_with(client, days, max_count)
         finally:
             _ACTIVE_CLIENT = None
+
+
+def _fetch_headers(client: "MiniIMAP", uids: list[int], names: str) -> dict[int, dict[str, str]]:
+    """{UID: 머리말}. 100통씩 한 번에 묻는다 (BODY.PEEK 이라 읽음 표시는 그대로)."""
+    out: dict[int, dict[str, str]] = {}
+    for i in range(0, len(uids), 100):
+        chunk = uids[i : i + 100]
+        status, lines = client.cmd(f"UID FETCH {','.join(map(str, chunk))} (UID BODY.PEEK[HEADER.FIELDS ({names})])")
+        if status != "OK":
+            continue
+        pending: bytes | None = None
+        for line, literal in lines:
+            m = re.search(rb"\bUID (\d+)", line)
+            if literal is not None:
+                if m:
+                    out[int(m.group(1))] = parse_headers(literal)
+                else:
+                    pending = literal  # 'UID n' 이 리터럴 뒤 줄에 오는 서버
+            elif m and pending is not None:
+                out[int(m.group(1))] = parse_headers(pending)
+                pending = None
+    return out
+
+
+FILL_MAX = 1000  # 한 번에 채우는 통수(998통 12.6초). 채우는 동안 메일 열기·보내기가 기다린다
+
+
+def _fill_recipients(client: "MiniIMAP", targets: list[tuple[str, str]], emails: list[dict]) -> None:
+    """1.12.71 까지 받아 둔 메일(받는 사람 하나, 참조 없음)의 머리말만 물어 받는 사람을 채운다. 본문은 다시 받지 않는다.
+
+    새 메일을 다 받은 뒤 맨 끝에 한다. 여기서 끊겨도 받은 메일은 저장하고, 못 채운 것은 다음 확인 때 채운다."""
+    old = [m for m in emails if "cc" not in m][:FILL_MAX]
+    try:
+        for raw, key in targets:
+            mails = {int(m["uid"]): m for m in old if m.get("folder") == key}
+            if not mails or not client.select_folder(raw):
+                continue
+            for uid, headers in _fetch_headers(client, list(mails), "FROM TO CC").items():
+                mail = mails.get(uid)
+                if mail is None:
+                    continue
+                fields = recipient_fields(headers)
+                if not fields["to"] and "@" in str(mail.get("toEmail") or ""):
+                    # 이번에 못 읽었으면 전에 읽은 주소를 지킨다
+                    fields = {"to": [{"name": n, "email": a} for n, a in mail_people(mail)], "cc": fields["cc"]}
+                if not mail.get("fromEmail"):
+                    fields |= sender_fields(headers)
+                mail.update(fields)
+    except _CONNECTION_ERRORS as exc:
+        print(f"  받는 사람을 다 채우지 못했습니다(다음 확인 때 이어서): {exc}")
+        close_session(logout=False)
 
 
 def _fetch_with(client: "MiniIMAP", days: int, max_count: int) -> list[dict]:
@@ -1548,6 +1667,7 @@ def _fetch_with(client: "MiniIMAP", days: int, max_count: int) -> list[dict]:
             if selected != raw:
                 if not client.select_folder(raw):
                     print(f"    [{key}] 폴더를 다시 열지 못해 새 메일을 건너뜁니다")
+                    selected = None  # SELECT 가 실패하면 서버에는 열린 폴더가 없다
                     fresh = []
                     ids = [i for i in ids if not stale(i)]
                 else:
@@ -1572,6 +1692,7 @@ def _fetch_with(client: "MiniIMAP", days: int, max_count: int) -> list[dict]:
             except Exception as e:
                 print(f"    메일 {key}:{msg_id} 처리 실패: {e}")
 
+    _fill_recipients(client, targets, emails)
     print(
         f"메일 {len(emails)}건 (새로 받은 것 {fetched_total}건, "
         f"그대로 쓴 것 {reused_total}건, 폴더 {len(targets)}개)"
@@ -1897,7 +2018,7 @@ def pending_replies(emails: list[dict], days: int = 3) -> list[dict]:
     # 받은 메일을 보낸사람별로 모아 둔다
     incoming: dict[str, list[str]] = {}
     for mail in emails:
-        if mail.get("folder") == "sent":
+        if mail.get("folder") in ("sent", "draft"):
             continue
         addr = (mail.get("fromEmail") or "").strip().lower()
         if addr:
@@ -1917,10 +2038,10 @@ def pending_replies(emails: list[dict], days: int = 3) -> list[dict]:
         if age < days:
             continue
 
-        targets = [a.strip().lower() for a in _split_addrs(mail.get("toEmail", "")) or []]
-        if not targets:
-            one = (mail.get("toEmail") or "").strip().lower()
-            targets = [one] if one else []
+        targets = [addr.strip().lower() for _name, addr in mail_people(mail)]
+        # 받는 사람에 나도 넣었으면 나는 뺀다(내가 나에게 보낸 메일이 답으로 세진다)
+        mine = str(mail.get("fromEmail") or "").strip().lower()
+        targets = [addr for addr in targets if addr != mine] or targets
         if not targets:
             continue
 
@@ -2141,7 +2262,7 @@ def replies_needed(emails: list[dict], me: str = "", skip: Any = (), days: int =
         if not isinstance(mail, dict) or mail.get("folder") != "sent":
             continue
         when = _naive_time(mail.get("date"))
-        for addr in _ADDR.findall(str(mail.get("toEmail") or "").lower()):
+        for addr in (a.strip().lower() for _name, a in mail_people(mail)):
             contacted.add(addr)
             if when:
                 sent_to.setdefault(addr, []).append(when)
@@ -2170,8 +2291,9 @@ def replies_needed(emails: list[dict], me: str = "", skip: Any = (), days: int =
         )
         if not personal or (not to_my_mail and _MASS_TEXT.search(mail_new_part(body)[:800])):
             continue
-        # 숨은 참조로 여럿에게 보낸 메일(받는 사람에 내가 없음)은 답장하라는 메일이 아니다
-        if not to_my_mail and me and me not in str(mail.get("toEmail") or "").lower():
+        # 숨은 참조로 여럿에게 보낸 메일(받는 사람에 내가 없음)이나 열 명 넘게 받은 메일은 답장하라는 메일이 아니다
+        people = {a.strip().lower() for _name, a in mail_people(mail)}
+        if not to_my_mail and ((me and me not in people) or len(people) > 10):
             continue
         if any(t > when for t in sent_to.get(sender, [])):
             continue  # 받은 뒤에 그 사람에게 메일을 보냈다 = 답했다
@@ -2179,6 +2301,12 @@ def replies_needed(emails: list[dict], me: str = "", skip: Any = (), days: int =
         if ask:
             out[mail_id] = {"ask": ask, "days": max(0, (now - when).days)}
     return out
+
+
+def _chip(name: str, addr: str) -> str:
+    """받는 사람 칸에 넣는 '"이름" <주소>' (app.js formatRecipient 와 같은 모양)"""
+    name = re.sub(r"[<>\\]", "", _one_line(name).replace('"', "'")).strip()
+    return f'"{name}" <{addr}>' if name else addr
 
 
 def build_reminder(mail: dict) -> dict:
@@ -2201,7 +2329,7 @@ def build_reminder(mail: dict) -> dict:
         f"--- 이전에 보낸 메일 ---\n{quoted}\n"
     )
     return {
-        "to": mail.get("toEmail", ""),
+        "to": ", ".join(_chip(name, addr) for name, addr in mail_people(mail)),
         "subject": subject,
         "body": body,
         "inReplyTo": mail.get("messageId", ""),
@@ -2436,12 +2564,10 @@ def _split_addrs(value: str) -> list[str]:
     받는 사람 칸은 칩으로 '"최미연/화학물리학과(학생)" <ckjzzz@dgist.ac.kr>' 처럼 이름을 붙여 넣는다.
     쉼표로만 자르면 이름 속 쉼표에서 깨지므로 email.utils 로 읽는다.
     """
-    from email.utils import formataddr, getaddresses
-
     if not value:
         return []
     out = []
-    for name, addr in getaddresses([str(value).replace(";", ",")]):
+    for name, addr in getaddresses([_one_line(str(value)).replace(";", ",")]):
         addr = addr.strip()
         if "@" not in addr:
             continue
@@ -2574,12 +2700,14 @@ def send_email(to_addr: str, subject: str, body: str,
     bcc_list = _split_addrs(bcc)
     if not to_list:
         raise ValueError("받는 사람 주소가 올바르지 않습니다.")
+    if ("@" in str(cc or "") and not cc_list) or ("@" in str(bcc or "") and not bcc_list):
+        raise ValueError("참조 주소를 읽지 못했어요. 참조 칸을 확인해 주세요.")  # 말없이 빼고 보내지 않는다
 
     msg = build_message(account, to_list, subject, body, cc_list, html, in_reply_to, references, attachments)
     recipients = _bare(to_list + cc_list + bcc_list)  # bcc는 헤더에 안 넣고 수신자에만 포함
     print(f"메일 발송 중... → {len(recipients)}명, 첨부 {len(attachments or [])}개 ({host}:{port})")
     context = ssl.create_default_context()
-    text = msg.as_string()
+    text = msg.as_string(maxheaderlen=78)  # 안 접으면 이름 붙은 참조 13명쯤부터 한 줄이 998자(규격)를 넘는다
     # 시간 제한은 큰 메일을 다 올리는 시간에도 걸린다(sendall 전체). 첨부 25MB 면 메일이 34MB 라 40초로는
     # 느린 망에서 끊긴다 — 크기에 맞춰 늘린다(초당 128KB 바닥). MiniIMAP.append 도 같은 까닭으로 늘린다.
     timeout = 40 + len(text) // (128 * 1024)
@@ -2731,25 +2859,8 @@ _MEAL_SCAN_SUBJECT = re.compile(
 
 
 def _scan_subjects(client: "MiniIMAP", uids: list[int]) -> dict[int, str]:
-    """{UID: 제목}. 100통씩 한 번에 묻는다 (헤더만, BODY.PEEK)."""
-    out: dict[int, str] = {}
-    for i in range(0, len(uids), 100):
-        chunk = uids[i : i + 100]
-        status, lines = client.cmd(f"UID FETCH {','.join(map(str, chunk))} (UID BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
-        if status != "OK":
-            continue
-        pending: bytes | None = None
-        for line, literal in lines:
-            m = re.search(rb"\bUID (\d+)", line)
-            if literal is not None:
-                if m:
-                    out[int(m.group(1))] = decode_mime_words(parse_headers(literal).get("subject", ""))
-                else:
-                    pending = literal  # 'UID n' 이 리터럴 뒤 줄에 오는 서버
-            elif m and pending is not None:
-                out[int(m.group(1))] = decode_mime_words(parse_headers(pending).get("subject", ""))
-                pending = None
-    return out
+    """{UID: 제목}"""
+    return {uid: decode_mime_words(h.get("subject", "")) for uid, h in _fetch_headers(client, uids, "SUBJECT").items()}
 
 
 def scan_meal_mails(kept: list[dict], force: bool = False) -> dict:

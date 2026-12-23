@@ -6500,6 +6500,8 @@ def _build_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
 
     # 주고받은 메일에 나온 주소: 동명이인 중 실제로 메일을 주고받은 사람을 고르는 데 쓴다
     mail = mail_snapshot(workspace) if hasattr(workspace, "emails_log") else {}  # 읽기만 한다
+    import email_reader
+
     known: set[str] = set()
     # 이름 → 메일에서 본 학교 주소. 조직도에 없는 사람(새 사용자는 교원만 있다)의 주소를 찾는 데 쓴다
     mail_names: dict[str, set[str]] = {}
@@ -6517,9 +6519,12 @@ def _build_course_staff(workspace: UserWorkspace) -> dict[str, Any]:
         for m in mail.get("emails") or []:
             seen(m.get("fromEmail"), m.get("fromName"))
             if m.get("folder") == "sent":
-                seen(m.get("toEmail"), m.get("toName"))
+                for name, addr in email_reader.mail_people(m):
+                    seen(addr, name)
             else:
-                known.add(str(m.get("toEmail") or "").strip().lower())
+                people = email_reader.mail_people(m)
+                if len(people) == 1:  # 여럿이 받은 메일의 다른 사람은 나와 주고받은 사람이 아니다
+                    known.add(people[0][1].strip().lower())
 
     def find_email(name: str, role: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         """(확실한 한 사람, 동명이인 후보들)"""
@@ -6706,15 +6711,21 @@ def mail_ai_people(workspace: UserWorkspace, text: str = "") -> list[dict[str, A
     by_email = {str(p.get("email", "")).lower(): p for p in people if p.get("email")}
     mail = mail_snapshot(workspace)  # 읽기만 한다
     recent: list[tuple[str, str, str]] = []
+    others: list[tuple[str, str, str]] = []
     if isinstance(mail, dict):
+        import email_reader
+
         for m in mail.get("emails") or []:
             if not isinstance(m, dict):
                 continue
             if m.get("folder") == "sent":
-                recent.append((str(m.get("date") or ""), str(m.get("toEmail") or ""), str(m.get("toName") or "")))
+                rows = [(str(m.get("date") or ""), addr, name) for name, addr in email_reader.mail_people(m)[:5]]
+                recent += rows[:1]
+                others += rows[1:]  # 단체 메일 몇 통이 자리를 다 차지하지 않게 뒤로 보낸다
             else:
                 recent.append((str(m.get("date") or ""), str(m.get("fromEmail") or ""), str(m.get("fromName") or "")))
         recent.sort(key=lambda x: x[0], reverse=True)
+        recent += sorted(others, key=lambda x: x[0], reverse=True)
         recent += [("", str(c.get("email") or ""), str(c.get("name") or "")) for c in mail.get("contacts") or [] if isinstance(c, dict)]
     count = 0
     for _, email, name in recent:
@@ -6811,6 +6822,54 @@ def _mail_ai_pick(ids: list[str], people: list[dict[str, Any]], allowed_text: st
             out.append({"name": p.get("name") or "", "email": p["email"], "address": _mail_ai_address(p),
                         "role": p.get("role") or "", "course": p.get("course") or ""})
     return out
+
+
+def _mail_ai_keep(res: dict[str, Any], people: list[dict[str, Any]], current: dict[str, Any],
+                  said: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """모델이 정한 받는 사람·참조 → (받는 사람, 참조). 2026-12-23.
+
+    모델의 목록을 그대로 따르되, 학생이나 답장이 넣은 참조가 말없이 빠지는 것만 막는다(전체 답장으로 채운 참조를 모델이
+    빼먹어 사라졌다). 뺄 때는 모델이 remove 에 적는다. AI 가 앞서 넣은 사람(current.ai)은 지키지 않는다 — 과목을 바꾸면
+    앞 과목 조교가 남았다. 규칙을 더 얹어 보니(원래 받는 사람 되살리기, 뺀 사람 막기) 1.12.71 보다 나빠지는 경우가 생겼다."""
+    import email_reader
+
+    def now(key: str) -> list[dict[str, Any]]:
+        return [{"name": p["name"], "email": p["email"].lower(), "address": email_reader._chip(p["name"], p["email"]),
+                 "role": "", "course": ""} for p in email_reader.read_people(str(current.get(key) or ""))]
+
+    old_to, old_cc = now("to"), now("cc")
+    allowed = " ".join([said, *(p["email"] for p in old_to + old_cc)])
+    to = _mail_ai_pick(res.get("to") or [], people, allowed)
+    cc = _mail_ai_pick(res.get("cc") or [], people, allowed)
+    ids = {p["id"]: p["email"].lower() for p in people}
+    gone: set[str] = set()
+    for raw in res.get("remove") or []:
+        token = str(raw).strip()
+        if token.lower() in ("cc", "참조"):
+            old_cc = []
+            continue
+        found = re.search(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", token)
+        gone.add(ids.get(token) or (found.group(0).lower() if found else ""))
+        gone |= {p["email"] for p in old_to + old_cc if p["name"] and p["name"].split("/")[0] == token.split("/")[0]}
+    gone -= {p["email"] for p in to + cc}  # 모델이 고른 사람은 빼지 않는다
+    placed = {str(e).strip().lower() for e in current.get("ai") or []}
+    # 참조 이야기가 없거나(None) 아무도 정하지 않았으면 AI 가 넣었던 참조도 그대로 둔다
+    silent = res.get("cc") is None or (not (to or cc) and res.get("to") is not None)
+    if not to:
+        left = [p for p in old_to if p["email"] not in gone]
+        # 참조로 옮긴 사람은 뺀다. to 를 아예 안 적었는데 아무도 안 남으면 받는 사람까지 cc 에 섞어 적은 것이라 그대로 둔다
+        to = [p for p in left if p["email"] not in {c["email"] for c in cc}] or (left if res.get("to") is None else [])
+    before = {p["email"]: p for p in old_cc + old_to}
+
+    def shaped(p: dict[str, Any]) -> dict[str, Any]:
+        had = before.get(p["email"])  # 있던 사람은 칸에 적힌 모양 그대로 두고 역할·과목만 더한다
+        return {**p, "address": had["address"]} if had and had["name"] else p
+
+    picked = {p["email"]: p for p in cc}
+    kept = [picked.get(p["email"], p) for p in old_cc
+            if p["email"] in picked or (p["email"] not in gone and (silent or p["email"] not in placed))]
+    out = {p["email"]: shaped(p) for p in kept + cc}
+    return [shaped(p) for p in to], [p for email, p in out.items() if all(email != x["email"] for x in to)]
 
 
 _MAIL_AI_ID = re.compile(r"\s*\(\s*p\d+(?:\s*[,·/]\s*p\d+)*\s*\)|(?<![A-Za-z0-9])p\d+(?![0-9])")
@@ -6911,25 +6970,19 @@ def mail_ai_compose(workspace: UserWorkspace, payload: dict[str, Any], provider:
     extra = {
         "timetable": _mail_ai_timetable(workspace),
         "deadlines": _mail_ai_deadlines(workspace),
-        "current": {**{k: str(current.get(k) or "")[:500] for k in ("to", "cc", "subject")},
-                    "body": str(current.get("body") or "")[:3000]},  # 학생이 본문에 이미 쓴 글
+        "current": {"to": str(current.get("to") or "")[:4000], "cc": str(current.get("cc") or "")[:4000],
+                    "subject": str(current.get("subject") or "")[:500],
+                    "body": str(current.get("body") or "")[:3000],  # 학생이 본문에 이미 쓴 글
+                    "dropped": ", ".join(str(e) for e in current.get("dropped") or [])[:1000]},  # 되묻는 동안 칸에서 뺀 사람
         "quote": str(payload.get("quote") or "")[:4000],
     }
     # 두 번째로 묻고 나면 더 묻지 않는다(학생이 질문만 받다 끝나지 않게)
     force = bool(payload.get("force")) or int(payload.get("round") or 0) >= 2
     res = ai_cli.compose_mail(request, answers, people, me, extra, force, provider, model)
-    allowed = " ".join([request, answer_text, str(current.get("to") or ""), str(current.get("cc") or "")])
-    to = _mail_ai_pick(res.get("to") or [], people, allowed)
-    cc = [p for p in _mail_ai_pick(res.get("cc") or [], people, allowed) if all(p["email"] != t["email"] for t in to)]
+    to, cc = _mail_ai_keep(res, people, current, f"{request} {answer_text}")
     meta = {"engine": res.get("modelLabel") or ai_cli.LABELS.get(res.get("provider"), ""), "seconds": res.get("seconds")}
     if res.get("ask"):
         return {"ok": True, "ask": _mail_ai_ask(res["ask"]), "to": to, "cc": cc, **meta}
-    # 받는 사람 칸에 이미 있던 사람(답장)을 모델이 빼먹으면 그대로 둔다
-    if not to and current.get("to"):
-        m = re.search(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", str(current.get("to")))
-        if m:
-            to = [{"name": "", "email": m.group(0).lower(), "address": str(current.get("to")).split(",")[0].strip(),
-                   "role": "", "course": ""}]
     staff = get_course_staff(workspace).get("courses") or {}
     table = read_json(workspace.timetable_path, {})
     entries = table.get("entries") if isinstance(table, dict) and isinstance(table.get("entries"), list) else []
@@ -6977,10 +7030,9 @@ def mail_ai_revise(workspace: UserWorkspace, payload: dict[str, Any], provider: 
             out.pop("subject")
         else:
             out["subject"] = re.sub(r"\s{2,}", " ", _SUBJECT_JUNK.sub("", out["subject"])).strip() or mail["subject"]
-    allowed = " ".join([instruction, mail["to"], mail["cc"]])
-    for key in ("to", "cc"):
-        if key in res:
-            out[key] = _mail_ai_pick(res[key], people, allowed)
+    # 받는 사람을 바꾸라는 지시일 때만. to 없이 온 cc: [] 는 '참조를 비우라' 는 답이고, 둘 다 빈 목록이면 할 말이 없는 것이다
+    if any(res.get(k) for k in ("to", "cc", "remove")) or (res.get("cc") is not None and res.get("to") is None):
+        out["to"], out["cc"] = _mail_ai_keep(res, people, {**mail, "ai": payload.get("ai")}, instruction)
     return {"ok": True, "mail": out, "note": _mail_ai_text(res.get("note")), **meta}
 
 

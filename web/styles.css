@@ -1217,6 +1217,7 @@ select:focus {
 .deadline-list {
   display: flex;
   flex-direction: column;
+  container: deadlines / inline-size;
 }
 
 .deadline-row {
@@ -2218,6 +2219,36 @@ tbody tr:hover {
 .deadline-remove .icon {
   width: 15px;
   height: 15px;
+}
+
+/* 목록이 좁으면(대시보드 반 폭, 휴대폰) 두 줄로. 창 폭으로 나누면 창 1100px 의 대시보드에서 과제 이름이 한 글자만 보였다 */
+@container deadlines (max-width: 620px) {
+  .deadline-row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    grid-template-areas: "badge main main remove" "badge meta submit submit";
+    column-gap: 10px;
+    row-gap: 6px;
+    align-items: center;
+  }
+  .deadline-row .dday-badge { grid-area: badge; align-self: start; }
+  .deadline-row .deadline-main { grid-area: main; }
+  .deadline-row .deadline-meta {
+    grid-area: meta;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    text-align: left;
+  }
+  .deadline-row .submit-badge { margin-top: 0; }
+  .deadline-row .deadline-submit { grid-area: submit; }
+  .deadline-row .deadline-remove,
+  .deadline-row .deadline-restore { grid-area: remove; }
+}
+@container deadlines (max-width: 370px) {
+  .deadline-row { grid-template-areas: "badge main main remove" "badge meta meta meta" "submit submit submit submit"; }
+  .deadline-row .dday-badge { min-width: 48px; padding: 4px 8px; font-size: 11.5px; }
 }
 
 /* ===== 상단 진행 칩 + 물방울 ===== */
@@ -10114,6 +10145,8 @@ html.vt-quick::view-transition-new(topbar) { animation: vt-soft-fade 0.15s ease 
   align-items: center;
   gap: 5px;
   min-height: 38px;
+  max-height: 136px; /* 전체 답장에 30명이 들어가면 본문이 화면 밖으로 밀렸다 */
+  overflow-y: auto;
   padding: 4px 6px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -10415,28 +10448,6 @@ body.mail-resizing iframe { pointer-events: none; } /* 끄는 중 본문 iframe 
   /* 화면 머리 */
   .dash-tools { position: static; }
   .hero-panel .hero-sub { margin-left: 0; }
-
-  /* 과제 마감: 한 줄에 다 넣으면 오른쪽이 잘렸다 → 두 줄 */
-  .deadline-row {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    grid-template-areas: "badge main" "badge meta" "submit submit";
-    column-gap: 10px;
-    row-gap: 6px;
-    align-items: start;
-  }
-  .deadline-row .dday-badge { grid-area: badge; min-width: 48px; padding: 4px 8px; font-size: 11.5px; }
-  .deadline-row .deadline-main { grid-area: main; min-width: 0; }
-  .deadline-row .deadline-meta {
-    grid-area: meta;
-    display: flex;
-    gap: 6px;
-    align-items: center;
-    text-align: left;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-  }
-  .deadline-row .deadline-submit { grid-area: submit; justify-self: stretch; text-align: center; }
 
   /* 캘린더: 칸에는 점만, 날짜를 누르면 아래에서 시트가 올라온다 */
   .calendar-grid { gap: 2px; padding: 8px 6px; }

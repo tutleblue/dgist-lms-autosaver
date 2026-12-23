@@ -573,10 +573,21 @@ def _clean_ask(raw) -> list[dict]:
     return out[:3]
 
 
-def _ids(raw) -> list[str]:
+# 앱은 이 목록을 그대로 따른다. 학생·답장이 넣은 참조만 remove 에 없으면 지킨다(web_ui._mail_ai_keep)
+REMOVE_RULE = (
+    "- to 와 cc 에는 이 메일을 받을 사람과 참조를 빠짐없이 모두 적습니다. 메일 칸에 이미 있는 사람도 계속 받으면 함께 적습니다\n"
+    "  ([사람 목록]에 없으면 칸에 적힌 주소로). 맨 앞에는 호칭할 사람을 적습니다.\n"
+    "- remove 에는 메일 칸에 있던 사람 가운데 이번에 빠지는 사람의 주소를 모두 적습니다(참조를 모두 빼면 [\"cc\"]).\n"
+    "  예: '교수님께만'·'교수님께 따로 답장' → [\"cc\"] 와 받는 사람 칸의 다른 사람 주소. '조교님은 빼 줘' → 조교님 주소.\n"
+    "  다른 과목이나 다른 사람에게 보내는 메일로 바뀌면 앞 과목 교수님·조교님 주소.\n"
+    "- 빼라는 뜻이 없으면 칸에 있던 사람을 빼지 않습니다. '수요일은 빼고 다 돼요', '첨부를 참조해 달라고 해 줘' 는 사람 이야기가 아닙니다.\n"
+)
+
+
+def _ids(raw, limit: int = 100) -> list[str]:
     if isinstance(raw, str):
         raw = [x for x in re.split(r"[,\s]+", raw) if x]
-    return [str(x).strip() for x in (raw or []) if str(x).strip()][:6] if isinstance(raw, list) else []
+    return [str(x).strip() for x in (raw or []) if str(x).strip()][:limit] if isinstance(raw, list) else []
 
 
 def _people_lines(people: list[dict]) -> str:
@@ -641,6 +652,7 @@ def compose_mail(request: str, answers: list[dict], people: list[dict], me: dict
     cur = extra.get("current") if isinstance(extra.get("current"), dict) else {}
     cur_lines = "\n".join(f"- {k}: {v}" for k, v in (
         ("받는 사람", cur.get("to")), ("참조", cur.get("cc")), ("제목", cur.get("subject")),
+        ("학생이 칸에서 직접 뺀 사람(다시 넣어 달라고 하지 않으면 넣지 않음)", cur.get("dropped")),
     ) if v)
     # 학생이 본문에 이미 쓴 글(답장 원문 앞까지) — 2026-11-11 사용자: '제목이나 내용을 이미 썼을 때도 그 맥락을 반영해서'
     written = str(cur.get("body") or "").strip()[:3000]
@@ -659,6 +671,8 @@ def compose_mail(request: str, answers: list[dict], people: list[dict], me: dict
         "  과제 제출·실습·채점처럼 조교가 맡는 일은 조교에게 보내고, 필요할 때만 교수님을 참조로 넣습니다.\n"
         "- 학생이 '참조 빼', '조교님께만' 처럼 정하면 그대로 따릅니다.\n"
         "- [지금 메일 칸]에 받는 사람이 이미 있으면(답장 등) 학생이 바꾸라고 하지 않는 한 그 사람에게 보냅니다.\n"
+        f"{REMOVE_RULE}"
+        "- 받을 사람이 [사람 목록]에 없고 주소도 모르면(친구 등) to 는 [] 로 두고, 칸에 있던 다른 사람은 remove 에 적습니다.\n"
         "- 누구에게 보낼지 정말 모르겠으면 묻습니다(보기는 목록의 알맞은 사람 2~4명, '이름 (역할·과목)' 꼴).\n\n"
         "[묻기]\n"
         "- 메일을 쓰는 데 꼭 필요한데 학생 말·[이미 받은 답]에 없는 것만 묻습니다(예: 결석 날짜, 사유, 어느 과목·과제인지,\n"
@@ -689,8 +703,8 @@ def compose_mail(request: str, answers: list[dict], people: list[dict], me: dict
         f"{NATURAL_KO}\n"
         f"[상황별로 들어가면 좋은 것]\n{SITUATION_GUIDE}\n\n"
         "출력은 JSON 하나만(설명·코드 블록 없이):\n"
-        '- 물어야 하면: {"ask": [{"q": "질문", "options": ["보기1", "보기2", "보기3"]}], "to": ["id"], "cc": ["id"]}  (to·cc 는 이미 정했으면)\n'
-        '- 쓸 수 있으면: {"to": ["id"], "cc": ["id"], "course": "과목 이름(과목 일이 아니면 빈칸)", "lang": "ko 또는 en", '
+        '- 물어야 하면: {"ask": [{"q": "질문", "options": ["보기1", "보기2", "보기3"]}], "to": ["id"], "cc": ["id"], "remove": []}  (to·cc 는 이미 정했으면)\n'
+        '- 쓸 수 있으면: {"to": ["id"], "cc": ["id"], "remove": [], "course": "과목 이름(과목 일이 아니면 빈칸)", "lang": "ko 또는 en", '
         '"subject": "제목", "hello": "호칭 다음 인사 한 줄(없으면 빈칸)", "intro": "자기소개(없으면 빈칸)", '
         '"content": "용건 본문(문단 사이는 빈 줄)", "closing": "맺음 문장", "signoff": "올림·드림 또는 Sincerely,·Best regards,·Best,", '
         '"note": "누구에게 보내고 누구를 참조로 넣었는지와 까닭(한 줄, 해요체, id 는 적지 않음)"}\n\n'
@@ -709,7 +723,7 @@ def compose_mail(request: str, answers: list[dict], people: list[dict], me: dict
     data = _json_from(res["text"])
     if data is None:
         # JSON 이 아니면 글을 용건으로 본다(받는 사람은 못 정함)
-        return {**res, "ask": [], "to": [], "cc": [], "course": "", "lang": "", "subject": "",
+        return {**res, "ask": [], "to": [], "cc": [], "remove": [], "course": "", "lang": "", "subject": "",
                 "content": _content_only(res["text"]), "note": ""}
     ask = [] if force else _clean_ask(data.get("ask"))
     lang = str(data.get("lang") or "").strip().lower()
@@ -725,6 +739,7 @@ def compose_mail(request: str, answers: list[dict], people: list[dict], me: dict
         "ask": ask,
         "to": _ids(data.get("to")),
         "cc": _ids(data.get("cc")),
+        "remove": _ids(data.get("remove")),
         "course": str(data.get("course") or "").strip()[:120],
         "lang": lang if lang in ("ko", "en") else "",
         "subject": str(data.get("subject") or "").strip().splitlines()[0][:200] if data.get("subject") else "",
@@ -811,12 +826,13 @@ def revise_mail(instruction: str, mail: dict, people: list[dict], provider: str 
         f"{FRAME_RULES}\n"
         f"{NATURAL_KO}\n"
         f"{mark_rule}"
-        "- 받는 사람·참조를 바꾸라는 지시면 [사람 목록]의 id(또는 학생이 적은 주소)로 to·cc 를 줍니다(바뀐 뒤 전체). 아니면 넣지 마세요.\n"
+        "- 받는 사람·참조를 바꾸라는 지시면 [사람 목록]의 id(또는 학생이 적은 주소)로 to·cc 를 줍니다. 아니면 to·cc·remove 를 넣지 마세요.\n"
+        f"{REMOVE_RULE}"
         "  받는 사람이 바뀌면 호칭·인사도 그 사람에 맞게 고칩니다.\n"
         "- 내용이 바뀌어 제목이 맞지 않게 되거나 제목을 고치라는 지시면 subject 를 줍니다. 아니면 넣지 마세요.\n"
         f"{ask_rule}"
         "출력은 JSON 하나만(설명·코드 블록 없이): "
-        '{"body": "고친 메일 본문 전체", "subject": "…", "to": ["id"], "cc": ["id"], "note": "무엇을 고쳤는지 20자 안팎 한 줄(해요체, 예: \'두 문단으로 줄였어요\', id 는 적지 않음)"}\n\n'
+        '{"body": "고친 메일 본문 전체", "subject": "…", "to": ["id"], "cc": ["id"], "remove": ["주소"], "note": "무엇을 고쳤는지 20자 안팎 한 줄(해요체, 예: \'두 문단으로 줄였어요\', id 는 적지 않음)"}\n\n'
         f"[달력] {_calendar(28)}\n\n"
         f"[사람 목록: id | 이름 | 역할 | 과목·소속 | 어디서 | 주소]\n{_people_lines(people) or '- (없음)'}\n\n"
         f"[메일 머리]\n{head or '- (비어 있음)'}\n\n[메일 본문]\n<<<\n{body}\n>>>\n\n"
@@ -846,7 +862,7 @@ def revise_mail(instruction: str, mail: dict, people: list[dict], provider: str 
             res = {**res, "formalFixed": len(issues)}
     if isinstance(data.get("subject"), str) and data["subject"].strip():
         out["subject"] = data["subject"].strip().splitlines()[0][:200]
-    for key in ("to", "cc"):
+    for key in ("to", "cc", "remove"):
         if isinstance(data.get(key), (list, str)):
             out[key] = _ids(data.get(key))
     return {**res, **out}

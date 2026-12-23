@@ -510,12 +510,14 @@ def build(folder: Path, real_root: Path, lang: str = "ko", academic_seed: dict[s
 
     def mail(uid: int, folder_: str, sender: tuple[str, str], to: tuple[str, str], hours_ago: float,
              subject: str, body: str, category: str, unread: bool = False, starred: bool = False,
-             reply: bool = False, score: int = 0, event: datetime | None = None) -> None:
+             reply: bool = False, score: int = 0, event: datetime | None = None,
+             cc: tuple[tuple[str, str], ...] = ()) -> None:
         when = now - timedelta(hours=hours_ago)
         html_body = "".join(f"<p>{line}</p>" for line in body.split("\n") if line)
         item = {
             "id": f"{folder_}:{uid}", "uid": uid, "folder": folder_, "messageId": f"<demo-{uid}@example.com>",
             "subject": subject, "fromName": sender[0], "fromEmail": sender[1], "toName": to[0], "toEmail": to[1],
+            "to": [{"name": to[0], "email": to[1]}], "cc": [{"name": n, "email": a} for n, a in cc],
             "date": iso(when), "isReply": reply, "unread": unread, "snippet": " ".join(body.split())[:300],
             "body": body, "bodyHtml": f'<div style="font-family:sans-serif;line-height:1.6">{html_body}</div>',
             "inlineImages": [], "attachments": [], "hasAttachment": False, "bodyVersion": 3, "starred": starred,
@@ -559,7 +561,7 @@ def build(folder: Path, real_root: Path, lang: str = "ko", academic_seed: dict[s
     mail(91005, "inbox", ta(phys), you, 28, _t(lang, "Re: 실험 보고서 3 질문", "Re: Question on Lab Report 3"),
          _t(lang, "안녕하세요.\n그래프는 손으로 그려서 사진으로 붙여도 됩니다.\n\n심청 드림",
             "Hi,\nA hand-drawn graph is fine. You can attach a photo of it.\n\nCheong (TA)"),
-         "답신", reply=True)
+         "답신", reply=True, cc=(prof(phys),))
     mail(91006, "inbox", careers, you, 46,
          _t(lang, f"[진로] {_md(career, 'ko')} 18:00 선배와의 대화 신청 안내", f"[Career] Talk with alumni, {_md(career, 'en')} 6 PM"),
          _t(lang, f"선배와의 대화를 엽니다.\n일시: {_md(career, 'ko')} 18:00\n장소: 학생회관 2층\n신청은 이번 주까지 받습니다.",
