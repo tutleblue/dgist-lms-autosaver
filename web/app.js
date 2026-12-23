@@ -2003,11 +2003,24 @@ function openCompose({ to = "", cc = "", bcc = "", subject = "", body = "", html
    서버 원본에서 숨은참조·첨부·우리 번호(draftId)까지 채운다(/api/mail/draft). 다시 저장하면 이 임시 메일을 새 판으로
    바꾸고, 보내거나 작성 취소하면 정리한다(replaceUid = 이 메일 번호 — 웹메일에서 만든 것은 우리 번호가 없다).
    서버에서 못 읽으면 목록에 있는 내용으로라도 연다(숨은참조·첨부는 빠질 수 있다고 알린다). */
-async function resumeDraft(mail) {
-  if (state.mailPane === "compose" && autosave.dirty && composeHasContent()) {
+/* 쓰던 다른 메일이 있으면 임시 보관함에 먼저 넣는다. 쓰기 칸은 하나라, 목록으로 나와 15초(자동 저장) 안에 답장·전달을
+   열면 쓰던 글이 덮여 사라졌다(2026-12-23 재현). 저장 못 했는데 사용자가 그만두면 false — 쓰던 글은 그대로다. */
+async function keepWrittenMail() {
+  if (!autosave.dirty || !composeHasContent()) return true;
+  window.clearTimeout(autosave.server);
+  if (autosave.busy) {
+    await autosave.inflight; // 앞 저장이 끝난 뒤, 그사이 더 쓴 것까지 한 번 더
     window.clearTimeout(autosave.server);
-    await saveDraftToServer({ auto: true }); // 쓰던 다른 메일은 먼저 저장해 둔다
   }
+  await saveDraftToServer({ auto: false }); // 큰 첨부까지 넣는다 (자동 저장은 뺀다)
+  if (!autosave.dirty) return true;
+  return uiConfirm("쓰던 메일을 임시 보관함에 저장하지 못했어요. 새로 쓰면 쓰던 글이 사라져요.", {
+    title: "쓰던 메일이 있어요", danger: true, ok: "새로 쓰기",
+  });
+}
+
+async function resumeDraft(mail) {
+  if (!(await keepWrittenMail())) return;
   const known = mail.uid !== null && mail.uid !== undefined && !mail.pendingTrash;
   let draft = null;
   if (known) {
@@ -3228,7 +3241,7 @@ async function toggleStarOnServer(mail) {
    받는 사람이 파일을 못 받았다(2026-10-27 사용자 신고). 한도(ATTACH_LIMIT)를 넘는 것은 빼고 알린다. */
 async function forwardCurrentEmail() {
   const mail = state.replyContext;
-  if (!mail) return;
+  if (!mail || !(await keepWrittenMail())) return;
   await ensureMailBody(mail);
   const subject = /^\s*fwd?\s*:/i.test(mail.subject) ? mail.subject : `Fwd: ${mail.subject}`;
   const when = mail.date ? formatEmailDate(mail.date) : "";
@@ -3442,14 +3455,16 @@ async function composeReminder(id) {
 
 async function replyToCurrentEmail(all = false) {
   const mail = state.replyContext;
-  if (!mail) return;
+  if (!mail || !(await keepWrittenMail())) return;
   // 목록에서 바로 답장하면 본문이 아직 안 와 있을 수 있다 (인용이 비면 곤란하다)
   await ensureMailBody(mail);
   const subject = /^\s*re\s*:/i.test(mail.subject) ? mail.subject : `Re: ${mail.subject}`;
 
   // 전체 답장: 원래 받는 사람들도 참조에 넣는다. 단 내 주소는 뺀다.
+  // 내가 보낸 메일에 답하면 나에게가 아니라 그때 받은 사람에게 (여러 명이면 주소를 모르니 비워 둔다)
+  const sent = mail.folder === "sent";
   let cc = "";
-  if (all) {
+  if (all === true && !sent) {
     const me = (state.config?.schoolEmail || "").toLowerCase();
     cc = String(mail.toEmail || "")
       .split(/[,;]+/)
@@ -3459,14 +3474,14 @@ async function replyToCurrentEmail(all = false) {
   }
 
   openCompose({
-    to: mail.fromEmail,
+    to: sent ? mail.toEmail || "" : mail.fromEmail,
     cc,
     subject,
     html: `<br>${replyQuoteHtml(mail)}`, // 쓸 줄 하나 + 인용(인용 위 여백은 인용 칸이 가진다)
     replyOf: mail,
     inReplyTo: mail.messageId || "",
     references: mail.messageId || "",
-    title: all ? "전체 답장" : "답장",
+    title: all === true ? "전체 답장" : "답장",
   });
 }
 
@@ -6976,6 +6991,7 @@ function bindEvents() {
 
   $("#emailSearchInput").addEventListener("input", (event) => {
     state.emailQuery = event.target.value;
+    state.mailSelected = new Set(); // 검색으로 안 보이게 된 메일에 답장·삭제가 걸리지 않게 (폴더를 옮길 때와 같다)
     renderEmails();
   });
 
@@ -7418,8 +7434,19 @@ function bindEvents() {
         showToast("답장·전달은 한 통씩만 됩니다.");
         return;
       }
-      openMail(mails[0]);
-      window.setTimeout(() => replyToCurrentEmail(), 250);
+      const mail = mails[0];
+      if (!mail) {
+        showToast("먼저 메일을 선택해 주세요.");
+        return;
+      }
+      if (mail.folder === "draft") {
+        // 임시보관은 열면 쓰던 글이 이어진다. 답장까지 이어 부르면 앞서 연 다른 메일에 답하게 된다
+        showToast("쓰던 메일에는 답장·전달을 할 수 없어요.");
+        return;
+      }
+      openEmailDetail(mail);
+      if (kind === "forward") forwardCurrentEmail();
+      else replyToCurrentEmail();
       return;
     }
     if (kind === "delete") {
@@ -7496,7 +7523,8 @@ function bindEvents() {
 
   // 읽기 pane 버튼
   $("#readBackButton").addEventListener("click", () => showMailPane("list"));
-  $("#readReplyButton").addEventListener("click", replyToCurrentEmail);
+  // 함수를 그대로 넘기면 클릭 정보가 all 자리에 들어가 늘 '전체 답장' 이 됐다(2026-12-23)
+  $("#readReplyButton").addEventListener("click", () => replyToCurrentEmail());
   $("#readMarkButton").addEventListener("click", () => {
     const mail = state.replyContext;
     if (mail) {
@@ -7521,7 +7549,7 @@ function bindEvents() {
   $("#readStarButton")?.addEventListener("click", () => toggleStarOnServer(state.replyContext));
 
   $("#readReplyAllButton")?.addEventListener("click", () => replyToCurrentEmail(true));
-  $("#readForwardButton")?.addEventListener("click", forwardCurrentEmail);
+  $("#readForwardButton")?.addEventListener("click", () => forwardCurrentEmail());
 
   // 더보기 메뉴
   const moreBtn = $("#readMoreButton");
@@ -8671,7 +8699,7 @@ async function renderStorage() {
       ${disk.low ? `<p class="storage-warn">디스크 여유 공간이 부족합니다. 지난 학기 자료를 정리해 보세요.</p>` : ""}
       ${shared}
       <details class="st-clean">
-        <summary>강의자료 정리하기 <span>지난 학기 자료를 지워 공간을 비웁니다</span></summary>
+        <summary>강의자료 정리하기 <span>지난 학기 자료를 휴지통으로 보냅니다</span></summary>
       ${
         s.semesters.length
           ? `<div class="storage-group">
@@ -8700,8 +8728,9 @@ async function renderStorage() {
                    (x) => `
                  <div class="storage-row">
                    <label>
-                     <input type="checkbox" data-course-storage="${escapeHtml(x.name)}" />
+                     <input type="checkbox" data-course-storage="${escapeHtml(x.name)}" data-course-sem="${escapeHtml(x.semester)}" />
                      <span title="${escapeHtml(x.name)}">${escapeHtml(shortText(x.name, 34))}</span>
+                     <span class="storage-size">${escapeHtml(x.semester)}</span>
                    </label>
                    <span class="storage-size">${x.human} · ${x.count}개</span>
                  </div>`,
@@ -8718,7 +8747,7 @@ async function renderStorage() {
              </p>`
           : ""
       }
-      <p class="st-clean-note">앱 보관함에서만 지움 · Drive·내 컴퓨터 사본은 남음 · 지난 학기 자료는 다시 못 받을 수 있음</p>
+      <p class="st-clean-note">Drive·내 컴퓨터 사본은 남음 · 휴지통을 비워야 공간이 생김 · 앱이 다시 받지는 않음</p>
       <div class="storage-actions">
         <button class="button compact danger" id="cleanupStorageButton" type="button" disabled>선택 항목 정리</button>
       </div>
@@ -8756,9 +8785,9 @@ async function renderStorage() {
     $("#cleanupStorageButton")?.addEventListener("click", async () => {
       const semesters = [...box.querySelectorAll("[data-sem]:checked")].map((c) => c.dataset.sem);
       const courses = [...box.querySelectorAll("[data-course-storage]:checked")].map(
-        (c) => c.dataset.courseStorage,
+        (c) => ({ semester: c.dataset.courseSem, name: c.dataset.courseStorage }),
       );
-      const names = [...semesters, ...courses];
+      const names = [...semesters, ...courses.map((c) => `${c.name} (${tr(c.semester)})`)];
       if (!names.length) return;
       // 한 문자열로 둔다. tr() 은 공백을 한 칸으로 줄인 문장 전체를 번역표와 맞추는데, 둘로 나눠 두면
       // 앞쪽 틀의 {0} 이 뒷문장까지 삼켜 영어 화면에 한국어 반쪽이 남았다.
@@ -8766,8 +8795,8 @@ async function renderStorage() {
       const list = names.map((n) => tr(n)).join(", ");
       if (
         !(await uiConfirm(
-          `다음 강의자료를 앱 보관함에서 지웁니다.\n${list}\n\n직접 넣은 파일과 드라이브·내 컴퓨터 사본은 그대로예요. 지난 학기 자료는 LMS에서 다시 받지 못할 수 있어요.`,
-          { title: "강의자료 정리", danger: true, ok: "지우기" },
+          `다음 강의자료를 휴지통으로 옮깁니다.\n${list}\n\n직접 넣은 파일과 드라이브·내 컴퓨터 사본은 그대로예요. 앱이 다시 받지는 않으니 필요하면 휴지통에서 되살리세요.`,
+          { title: "강의자료 정리", danger: true, ok: "휴지통에 넣기" },
         ))
       )
         return;

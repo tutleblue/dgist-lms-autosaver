@@ -4212,6 +4212,27 @@ def human_size(num: float) -> str:
     return f"{num:.1f} GB"
 
 
+def _path_key(path: Path) -> str:
+    """같은 파일인지 견줄 글자. Windows 는 대소문자를 가리지 않고, 맥은 한글을 풀어 적은 이름도 같은 파일로 본다."""
+    text = os.path.normcase(os.path.abspath(path))
+    # Windows·리눅스에서는 풀어 적은 이름이 다른 파일이다. 합쳐 보면 하나만 옮기고 기록은 둘 다 지운다
+    return unicodedata.normalize("NFC", text) if sys.platform == "darwin" else text
+
+
+def _recorded_files(download_dir: Path, metadata: Any):
+    """기록에 있는 자료마다 (견줄 글자, 실제 자리, 기록 이름, 기록). 다운로드 폴더 밖을 가리키는 기록은 뺀다."""
+    if not isinstance(metadata, dict):
+        return
+    root = _path_key(download_dir).rstrip(os.sep) + os.sep
+    for name, meta in metadata.items():
+        if not isinstance(meta, dict):
+            continue
+        path = download_dir / stored_relpath(str(name), meta)
+        key = _path_key(path)
+        if key.startswith(root):
+            yield key, path, str(name), meta
+
+
 def get_storage(workspace: UserWorkspace) -> dict[str, Any]:
     """다운로드 폴더 용량과 디스크 여유 공간, 학기·과목별 사용량."""
     config = read_config(workspace)
@@ -4221,10 +4242,12 @@ def get_storage(workspace: UserWorkspace) -> dict[str, Any]:
         metadata = {}
 
     per_semester: dict[str, dict[str, Any]] = {}
-    per_course: dict[str, dict[str, Any]] = {}
+    per_course: dict[tuple[str, str], dict[str, Any]] = {}  # 체육·세미나처럼 학기마다 이름이 같은 과목은 따로
     total = 0
     file_count = 0
     unknown = {"bytes": 0, "count": 0}
+    # 이름이 아니라 자리로 맞춘다 (cleanup_storage 와 같은 기준이라 보이는 개수만큼만 치운다)
+    recorded = {key: meta for key, _path, _name, meta in _recorded_files(download_dir, metadata)}
 
     if download_dir.exists():
         for entry in download_dir.rglob("*"):
@@ -4236,7 +4259,7 @@ def get_storage(workspace: UserWorkspace) -> dict[str, Any]:
                 continue
             total += size
             file_count += 1
-            meta = metadata.get(entry.name)
+            meta = recorded.get(_path_key(entry))
             if not meta:
                 unknown["bytes"] += size
                 unknown["count"] += 1
@@ -4248,7 +4271,7 @@ def get_storage(workspace: UserWorkspace) -> dict[str, Any]:
             s["bytes"] += size
             s["count"] += 1
             s["courses"].add(label)
-            c = per_course.setdefault(label, {"bytes": 0, "count": 0, "semester": sem})
+            c = per_course.setdefault((sem, label), {"bytes": 0, "count": 0})
             c["bytes"] += size
             c["count"] += 1
 
@@ -4308,9 +4331,9 @@ def get_storage(workspace: UserWorkspace) -> dict[str, Any]:
                     "bytes": v["bytes"],
                     "human": human_size(v["bytes"]),
                     "count": v["count"],
-                    "semester": v["semester"],
+                    "semester": sem,
                 }
-                for name, v in per_course.items()
+                for (sem, name), v in per_course.items()
             ),
             key=lambda x: x["bytes"],
             reverse=True,
@@ -4510,70 +4533,104 @@ def local_save_footprint(workspace: UserWorkspace, config: dict[str, Any]) -> di
 
 
 def cleanup_storage(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
-    """학기 또는 과목 단위로 '앱이 내려받은' 파일만 지운다.
+    """학기 또는 과목 단위로 '앱이 내려받은' 파일만 휴지통으로 보낸다.
 
     안전장치:
-    - file_metadata.json에 기록된 파일(= 앱이 직접 받은 것)만 대상으로 한다.
-      다운로드 경로가 사용자의 개인 Downloads 폴더로 잡혀 있는 경우가 있어,
-      기록에 없는 파일은 어떤 경우에도 건드리지 않는다.
-    - 대상이 명시되지 않으면 아무것도 지우지 않는다.
-    지운 파일은 downloaded_files.json에서도 빼서 다음 동기화 때 다시 받을 수 있게 한다.
+    - 폴더를 훑어 이름으로 찾지 않고, 기록(file_metadata.json)이 가리키는 바로 그 자리의 파일만 옮긴다.
+      예전엔 파일 이름만 맞춰 봐서, 1학기만 골라도 2학기의 같은 이름 파일(Syllabus.pdf)과 사용자가 직접 넣은
+      같은 이름 파일까지 지웠다(2026-12-23 재현: 1학기 3개를 고르면 5개가 지워짐).
+    - 바로 지우지 않고 휴지통으로. 휴지통이 안 받는 파일은 파일도 기록도 그대로 둔다.
+    - 대상이 명시되지 않으면 아무것도 옮기지 않는다.
+    downloaded_files.json 은 파일 이름이 아니라 받은 주소를 적어 두는 곳이라 손대지 않는다 — 치운 자료를 다음
+    동기화가 다시 받아 오지 않는다(화면에도 그렇게 적었다).
     """
     semesters = {str(s) for s in payload.get("semesters", []) if str(s).strip()}
-    courses = {str(c) for c in payload.get("courses", []) if str(c).strip()}
+    # 과목은 학기와 짝으로 받는다. 이름만 받던 때는 1학기 체육을 고르면 2학기 체육까지 치웠다
+    courses = {
+        (str(c.get("semester") or ""), str(c.get("name") or ""))
+        for c in payload.get("courses", [])
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    }
     if not semesters and not courses:
         raise ValueError("지울 학기나 과목을 선택해 주세요.")
 
+    # 동기화는 끝날 때 기록을 통째로 다시 쓴다. 겹치면 치운 자료의 기록이 되살아나거나 새 자료의 기록이 사라진다.
+    # 앱을 꺼 둔 사이 시작한 하루 한 번 동기화와, 동기화가 끝난 뒤 폴더 정리(finishing)도 같은 기록을 쓴다
+    with task_lock:
+        task = task_states.get(task_key(workspace.user_id, "sync"), {})
+        busy = (task.get("running") and task.get("kind") == "sync") or task.get("finishing")
+        if not busy and not background_sync.busy(workspace.root):
+            busy = workspace.user_id in _storage_cleaning
+            if not busy:
+                _storage_cleaning.add(workspace.user_id)  # 치우는 동안 start_task 가 동기화를 시작하지 않는다
+        else:
+            busy = True
+    if busy:
+        return {"ok": False, "removed": 0, "message": "강의자료를 받거나 정리하는 중이에요. 끝난 뒤에 다시 해 주세요."}
+    try:
+        return _cleanup_storage(workspace, semesters, courses)
+    finally:
+        with task_lock:
+            _storage_cleaning.discard(workspace.user_id)
+
+
+_storage_cleaning: set[str] = set()  # 강의자료를 휴지통으로 옮기는 중인 사용자 (task_lock 으로 지킨다)
+
+
+def _cleanup_storage(workspace: UserWorkspace, semesters: set[str], courses: set[tuple[str, str]]) -> dict[str, Any]:
     config = read_config(workspace)
     download_dir = Path(config.get("DOWNLOAD_PATH", str(workspace.default_download_path)))
     metadata = read_json(workspace.file_metadata_log, {})
-    if not isinstance(metadata, dict):
-        metadata = {}
 
-    removed_names: list[str] = []
-    freed = 0
-    if download_dir.exists():
-        for entry in list(download_dir.rglob("*")):
-            if not entry.is_file():
-                continue
-            meta = metadata.get(entry.name)
-            # 앱이 받은 기록이 없는 파일은 사용자 개인 파일일 수 있으므로 절대 건드리지 않는다
-            if not meta:
-                continue
-            course = str(meta.get("course", ""))
-            label = extract_course_label(course)
-            sem = extract_semester(course)
-            if sem not in semesters and label not in courses:
-                continue
-            try:
-                size = entry.stat().st_size
-                entry.unlink()
-                freed += size
-                removed_names.append(entry.name)
-            except OSError:
-                continue
+    targets: dict[str, tuple[Path, int, list[str]]] = {}
+    keep: set[str] = set()  # 고르지 않은 자료가 쓰는 자리
+    for key, path, name, meta in _recorded_files(download_dir, metadata):
+        course = str(meta.get("course", ""))
+        sem = extract_semester(course)
+        if sem not in semesters and (sem, extract_course_label(course)) not in courses:
+            keep.add(key)
+            continue
+        try:
+            size = path.stat().st_size
+        except OSError:
+            continue
+        targets.setdefault(key, (path, size, []))[2].append(name)
+    for key in keep:
+        targets.pop(key, None)
 
-    # 기록에서도 제거 → 필요하면 다시 받을 수 있음
-    if removed_names:
-        gone = set(removed_names)
-        log = read_json(workspace.downloaded_files_log, [])
-        if isinstance(log, list):
-            kept = [item for item in log if str(item) not in gone]
-            atomic_write_text(workspace.downloaded_files_log, 
-                json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8"
+    import file_trash
+
+    moved = set(file_trash.send_to_trash([path for path, _size, _names in targets.values()]))
+    done = [item for item in targets.values() if item[0] in moved]
+    freed = sum(size for _path, size, _names in done)
+    failed = len(targets) - len(done)
+
+    if done:
+        # 옮기는 사이 바뀌었을 수 있으니 다시 읽어 치운 것만 뺀다
+        fresh = read_json(workspace.file_metadata_log, {})
+        if isinstance(fresh, dict) and fresh:
+            for _path, _size, names in done:
+                for name in names:
+                    fresh.pop(name, None)
+            atomic_write_text(workspace.file_metadata_log, 
+                json.dumps(fresh, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-        for name in gone:
-            metadata.pop(name, None)
-        atomic_write_text(workspace.file_metadata_log, 
-            json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
 
+    if done and failed:
+        message = f"{len(done)}개를 휴지통으로 옮겼어요 ({human_size(freed)}). {failed}개는 옮기지 못해 그대로 두었어요."
+    elif done:
+        message = f"{len(done)}개를 휴지통으로 옮겼어요 ({human_size(freed)})"
+    elif failed:
+        message = "휴지통으로 옮기지 못해 그대로 두었어요. 파일이 열려 있거나 휴지통이 없는 드라이브일 수 있어요."
+    else:
+        message = "정리할 자료가 없어요."
     return {
-        "ok": True,
-        "removed": len(removed_names),
+        "ok": bool(done) or not failed,
+        "removed": len(done),
+        "failed": failed,
         "freedBytes": freed,
         "freedHuman": human_size(freed),
-        "message": f"{len(removed_names)}개 파일을 지워 {human_size(freed)}를 확보했습니다.",
+        "message": message,
     }
 
 
@@ -7681,6 +7738,8 @@ def start_task(workspace: UserWorkspace, kind: str, sync_mode: str = "fast", aut
         task_state = task_states.setdefault(task_key(workspace.user_id, kind), default_task_state())
         if auto and task_state.get("finishing"):
             return False, "방금 끝난 작업을 정리하는 중이에요."
+        if kind == "sync" and workspace.user_id in _storage_cleaning:
+            return False, "강의자료를 휴지통으로 옮기는 중이에요. 끝나면 다시 해 주세요."
         if task_state["running"]:
             if kind == "emails":
                 return False, "이미 메일을 가져오는 중이에요."

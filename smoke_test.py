@@ -14,6 +14,7 @@
     - 화면 서버를 빈 포트(0)에 띄워 /healthz, /, /app.js, 가벼운 /api 몇 개를 GET
     - 체험 모드(Store 심사용 가짜 데이터)를 켜면 데이터가 차고 바깥 연결이 막히며, 끄면 체험 폴더가 지워지는지
     - 작업 프로세스(`--autosaver-job smoke`)가 창 없이 뜨고 출력·데이터 경로가 이어지는지
+    - 자동 빌드(CI)에서만: 파일을 휴지통으로 보낼 수 있는지 (file_trash.py)
     - Playwright 드라이버(node)가 실행되는지, 맥이면 AppKit·WebKit·인증서 묶음
     - Windows Store 판(MSIX)이면 업데이트를 Store 에 맡기는지, 작업 프로세스가 같은 패키지 안에서 도는지
     - 리눅스면 PyQt6·QtWebEngine(창은 만들지 않음)·QtWebEngineProcess·인증서 묶음, 키링 대신 쓰는 0600 파일 길
@@ -655,6 +656,21 @@ def run(app) -> int:
         return f"{command[:2]} · 브라우저 {browser_setup.browser_label()}"
 
     check("Playwright 드라이버", playwright_driver)
+
+    if os.environ.get("CI"):
+        def trash_file():
+            # 강의자료 정리하기가 쓰는 휴지통 (운영체제마다 길이 다르다). 사용자의 휴지통에 시험 파일을 남기지 않게 자동 빌드에서만
+            import file_trash
+
+            target = Path.home() / "daling-smoke-휴지통 점검.txt"
+            target.write_text("daling smoke", encoding="utf-8")
+            moved = file_trash.send_to_trash([target])
+            if moved != [target] or target.exists():
+                target.unlink(missing_ok=True)
+                raise RuntimeError("휴지통으로 옮기지 못함")
+            return "옮겨짐"
+
+        check("휴지통", trash_file)
 
     if os.name == "nt":
         import runtime_config
