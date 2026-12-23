@@ -12,8 +12,8 @@ from runtime_config import (
 from lms_crawler import crawl_lms, load_file_metadata, get_all_courses
 import drive_uploader
 from drive_uploader import (
-    DriveLoginRequired, upload_to_drive_with_path, get_drive_service, get_or_create_folder, drive_folder_name, ROOT_FOLDER,
-    drive_scope_granted, explain_error, get_root_folder,
+    DriveLoginRequired, DriveAppBroken, upload_to_drive_with_path, get_drive_service, course_folder, ROOT_FOLDER,
+    drive_scope_granted, explain_error, get_root_folder, set_known_courses,
 )
 
 # 마지막 Drive 올리기 결과. 화면 서버가 읽어 상단 Drive 불빛·설정 카드에 실패를 보인다(web_ui.get_status 'driveResult').
@@ -87,8 +87,16 @@ async def run_job():
     # 로그인이 없거나 끊겼으면 드라이브만 건너뛴다 (뒤에서 로그인 창을 띄우지도 않는다).
     try:
         service = get_drive_service(interactive=False)
+    except DriveAppBroken as exc:
+        # 앱의 구글 클라이언트·프로젝트가 지워졌다. 사용자에게 로그인을 시키지 않는다 (calendar_sync.google_app_broken)
+        print(f"\n[Drive] {exc} 드라이브에는 올리지 않았습니다. (구글 응답: {exc.__cause__})")
+        _save_drive_status(state="app", error=str(exc))
+        _notify_new_files(new_files)
+        print("\n✅ 모든 작업 완료!")
+        return
     except DriveLoginRequired as exc:
-        print(f"\n[Drive] {exc} 드라이브에는 올리지 않았습니다. (설정 > 연결된 계정에서 로그인)")
+        cause = f" (구글 응답: {exc.__cause__})" if exc.__cause__ else ""
+        print(f"\n[Drive] {exc} 드라이브에는 올리지 않았습니다.{cause}")
         _save_drive_status(state="login", error=str(exc))
         _notify_new_files(new_files)
         print("\n✅ 모든 작업 완료!")
@@ -148,11 +156,13 @@ async def run_job():
     # 여기서 난 오류(권한·공간·인터넷)가 동기화 전체를 '실패' 로 만들어 뒤따르는 폴더 정리·내 컴퓨터 저장까지 건너뛰지 않게,
     # Drive 만 멈추고 까닭을 남긴다
     try:
+        # 같은 Drive 폴더 이름이 되는 과목(학기마다 같은 '체육')을 가리려면 아는 과목이 다 있어야 한다
+        set_known_courses([*all_courses, *(m.get('course') for _, _, m in targets)])
         root_id = get_root_folder(service)
         for course_name in all_courses:
             if not course_upload_enabled(course_name, upload_selection):
                 continue
-            get_or_create_folder(service, drive_folder_name(course_name), root_id)
+            course_folder(service, course_name, root_id)
     except Exception as exc:
         message = explain_error(exc)
         print(f"[Drive] 폴더를 만들지 못해 올리지 않았습니다: {message} ({exc})")

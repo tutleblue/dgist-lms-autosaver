@@ -85,7 +85,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: JSON 이 아님·UTF-8 이 아님(한글 중간에서 잘린 설정이면 예전엔 작업 프로세스가 멈춤)
         return {}
 
 

@@ -45,9 +45,9 @@ SWEEP_GET = (
     "/api/drive/get", "/api/drive/list", "/api/drive/picked?state=", "/api/email-body?id=1", "/api/emails", "/api/fglp", "/api/file?path=x",
     "/api/files", "/api/files/bulk", "/api/health", "/api/local-autosave/job", "/api/lock", "/api/mail-image",
     "/api/mail/attachment", "/api/mail/big-upload?job=", "/api/mail/discard-draft", "/api/mail/draft?uid=1", "/api/mail/eml", "/api/mail/folders", "/api/mail/me", "/api/mail/pending",
-    "/api/my-events", "/api/notices", "/api/place-search?q=", "/api/samsung-notes/job", "/api/samsung-notes/status",
+    "/api/meal-events", "/api/my-events", "/api/my-info", "/api/notices", "/api/place-search?q=", "/api/samsung-notes/job", "/api/samsung-notes/status",
     "/api/school-events", "/api/selection", "/api/seminars", "/api/shelves", "/api/shuttle", "/api/status",
-    "/api/storage", "/api/task", "/api/timetable", "/api/tutorial", "/api/ui-prefs", "/api/update/check",
+    "/api/storage", "/api/task", "/api/timetable", "/api/timetable/lms-plan", "/api/tutorial", "/api/ui-prefs", "/api/update/check",
     "/api/update/job", "/api/whats-new", "/api/window",
 )
 # 아래 '빠진 길' 비교는 쿼리 앞까지만 본다
@@ -63,12 +63,13 @@ SWEEP_POST = (
     "/api/gcal/sync-academic", "/api/google/connect", "/api/google/credentials", "/api/google/disconnect",
     "/api/local-autosave/run", "/api/mail/big-cancel", "/api/mail/discard-draft", "/api/mail/flow", "/api/mail/folder-create", "/api/mail/me",
     "/api/mail/move", "/api/mail/reminder", "/api/mail/reply-dismiss", "/api/mail/save-draft", "/api/mail/star", "/api/mail/translate",
-    "/api/mark-all-read", "/api/mark-read", "/api/my-events/delete", "/api/my-events/save", "/api/organize-files",
+    "/api/mark-all-read", "/api/mark-read", "/api/meal-events/register", "/api/my-events/delete", "/api/my-events/save",
+    "/api/my-info/connect", "/api/my-info/disconnect", "/api/my-info/refresh", "/api/organize-files",
     "/api/presence",
     "/api/refresh-deadlines", "/api/refresh-emails", "/api/restore-email", "/api/run", "/api/samsung-notes/organize",
     "/api/samsung-notes/send", "/api/save-local", "/api/selection", "/api/send-email", "/api/shelves/save", "/api/stop",
     "/api/storage/cleanup", "/api/storage/trash-browser", "/api/timetable/bulk", "/api/timetable/delete",
-    "/api/timetable/import-image", "/api/timetable/import-link", "/api/timetable/portal", "/api/timetable/save", "/api/tutorial/done",
+    "/api/timetable/import-image", "/api/timetable/import-link", "/api/timetable/lms-apply", "/api/timetable/lms-seen", "/api/timetable/portal", "/api/timetable/save", "/api/tutorial/done",
     "/api/tutorial/view", "/api/ui-prefs", "/api/update/apply", "/api/update/open-download", "/api/verify",
     "/api/whats-new/seen",
 )
@@ -77,6 +78,7 @@ SWEEP_POST = (
 SWEEP_POST_SKIP = (
     "/api/demo", "/api/restart", "/api/window", "/api/pick-folder", "/api/open-downloads", "/api/open-url",
     "/api/open-app-url", "/api/mail/open-link", "/api/open-file", "/api/ai/login",
+    "/api/clipboard",  # 사용자의 클립보드를 바꾼다
 )
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any, Iterable
@@ -29,6 +30,20 @@ TIMEZONE = "Asia/Seoul"
 # 이 앱이 만든 일정임을 표시하는 키 (다른 일정과 섞이지 않도록)
 _TAG = "dgist-autosaver"
 
+# 앱 쪽 구글 설정이 지워져 생기는 오류. 사용자가 다시 로그인해도 낫지 않으므로 '다시 연결하라' 고 하지 않는다.
+# 실측: 2026-12-15 Cloud 프로젝트 삭제 → Drive·캘린더 요청이 403 'Project #… has been deleted.',
+#       2026-12-22 OAuth 클라이언트 삭제 → 토큰 갱신이 401 deleted_client. 예전엔 영어 원문과 함께 '다시 로그인' 을 안내했다.
+GOOGLE_APP_BROKEN = "구글 연결이 앱 쪽 문제로 멈췄습니다. 다시 연결해도 낫지 않으니 앱 업데이트를 기다려 주세요."
+
+
+def google_app_broken(error: Any) -> bool:
+    """구글 오류(예외나 글)가 앱 쪽 설정 문제인지. drive_uploader·main·doctor 가 함께 쓴다."""
+    low = str(error).lower()
+    if any(key in low for key in ("deleted_client", "invalid_client", "disabled_client")):
+        return True
+    # 'Project #123 has been deleted'. 한 줄 안에서만 본다 — 'Final Project.pdf' 와 '계정이 지워짐' 이 다른 줄에 있을 수 있다
+    return re.search(r"project\b[^\n]{0,80}has been deleted", low) is not None
+
 
 def _credentials(token_path: str | None = None):
     """저장된 토큰으로 Credentials를 만든다. 만료 시 자동 갱신."""
@@ -41,9 +56,14 @@ def _credentials(token_path: str | None = None):
     creds = Credentials.from_authorized_user_file(path)
     if not creds.valid:
         if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            with open(path, "w", encoding="utf-8") as fp:
-                fp.write(creds.to_json())
+            try:
+                creds.refresh(Request())
+            except Exception as exc:
+                if google_app_broken(exc):
+                    raise RuntimeError(GOOGLE_APP_BROKEN) from exc
+                raise
+            # 바꿔 끼우기로 쓴다. 제자리에서 비우고 쓰면 그 틈에 자료 동기화가 빈 token.json 을 읽었다(점검 22번)
+            atomic_write_text(path, creds.to_json())
         else:
             raise RuntimeError("구글 인증이 만료되었습니다. 설정에서 다시 연결해 주세요.")
     return creds
@@ -455,6 +475,7 @@ def upsert_meal_event(
         "eventId": event.get("id", ""),
         "link": event.get("htmlLink", ""),
         "replaced": removed,
+        "created": not existing,  # 새로 넣었나, 있던 것을 고쳤나 — 되돌릴 때 전부터 있던 일정을 지우지 않게
     }
 
 

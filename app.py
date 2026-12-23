@@ -373,6 +373,32 @@ def check_announcement_alerts(workspace, config: dict) -> None:
     notify(f"새 공지 {len(fresh)}건", "\n".join(lines), private=True)
 
 
+PORTAL_STALE_DAYS = 30
+
+
+def check_portal_stale_alert(workspace) -> None:
+    """나의 정보를 받은 지 한 달이 지나면 한 번 알린다. 다시 받으면 그날부터 새로 센다.
+
+    포털 로그인은 며칠이면 끊기고 다시 이으려면 휴대폰 인증이 필요하다. 끊길 때마다나 시험 전에 알리는 안 대신
+    사용자가 이것만 두기로 했다(2026-12-22). 직접 '연결 끊기' 한 사람과 연결한 적 없는 사람에게는 알리지 않는다.
+    """
+    import student_portal
+
+    root = _portal_root()
+    if root is None or not student_portal.has_session(root) or student_portal.job_status()["running"]:
+        return
+    updated = student_portal.read_info(root).get("updatedAt")
+    age = student_portal._minutes_since(updated)
+    if age is None or age < PORTAL_STALE_DAYS * 24 * 60:
+        return
+    data = _load_alerts(workspace)
+    if data.get("portalStale") == updated:
+        return
+    data["portalStale"] = updated
+    _save_alerts(workspace, data)
+    notify("나의 정보", "업데이트한 지 한 달이 지났어요!")
+
+
 # ===== 인증번호 자동 복사 (2026-11-17) =====
 # 생활관·포털·바깥 서비스 인증 메일이 오면 메일을 열 필요 없이 번호를 클립보드에 넣고 알린다.
 # 인증번호는 보통 3~10분 안에 끝나므로 막 온 것(10분 안)만, 한 통에 한 번만. 화면의 navigator.clipboard 는
@@ -546,6 +572,9 @@ def scheduler_loop() -> None:
                 check_new_file_alerts(workspace, config)
                 check_announcement_alerts(workspace, config)
                 check_auth_code_alerts(workspace, config)
+                # 켜고 90초 뒤 포털을 다시 받아 보므로(student_portal.start_keeper) 그 뒤에 본다
+                if time.monotonic() - started_at > 180:
+                    check_portal_stale_alert(workspace)
             except Exception:
                 pass
 
@@ -1061,6 +1090,7 @@ def run_background() -> int:
             check_deadline_alerts(workspace, config)
             check_new_file_alerts(workspace, config)
             check_announcement_alerts(workspace, config)
+            check_portal_stale_alert(workspace)
         except Exception:
             pass
         background_sync.record_run(workspace.root, {

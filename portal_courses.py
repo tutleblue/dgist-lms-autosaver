@@ -55,11 +55,13 @@ def _settled(term: str, collected: datetime) -> bool:
 def by_term(info: dict[str, Any], now: datetime | None = None) -> dict[str, list[dict[str, Any]]]:
     """학기 → 수강 과목. 믿을 수 없는 학기는 뺀다(빈 dict 면 예전처럼 LMS 로 짐작한다).
 
-    포털 로그인은 며칠이면 끊긴다(2026-12-07 실측: 53시간). 수강신청 변경 기간에 끊긴 채로 옛 목록을 기준 삼으면
+    포털 로그인은 며칠이면 끊긴다(2026-12-07 한 번 잰 값: 28~53시간 사이). 수강신청 변경 기간에 끊긴 채로 옛 목록을 기준 삼으면
     막 넣은 과목을 '안 듣는 과목' 으로 내리게 되므로, 변경 기간 안에 모은 것은 일주일까지만 믿는다.
     """
+    # 수강 칸을 받은 시각. 모으기에서 이 칸만 실패하면 지난번 목록이 남으므로 전체 updatedAt 이 아니라 이 칸의 시각을 본다
+    fetched = info.get("fetchedAt") if isinstance(info.get("fetchedAt"), dict) else {}
     try:
-        collected = datetime.fromisoformat(str(info.get("updatedAt") or "")).replace(tzinfo=None)
+        collected = datetime.fromisoformat(str(fetched.get("courses") or info.get("updatedAt") or "")).replace(tzinfo=None)
     except (ValueError, AttributeError):
         return {}
     now = now or datetime.now()

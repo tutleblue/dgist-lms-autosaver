@@ -5658,10 +5658,10 @@ const RENDER_PARTS = [
     of: (s) => sig((s.shuttle || []).length, s.shuttleGroup) },
   { key: "fglp", views: ["storage"], render: renderFglp, of: () => "1" },
   { key: "myinfo", views: ["myinfo"], render: renderMyInfo,
-    of: (s) => sig(s.myInfo?.info?.updatedAt, s.myInfo?.job?.running, s.myInfo?.job?.step, s.myInfo?.job?.error,
+    of: (s) => sig(new Date().toDateString(), s.myInfo?.info?.updatedAt, s.myInfo?.job?.running, s.myInfo?.job?.step, s.myInfo?.job?.error,
       s.myInfo?.connected, s.myInfo?.hasSession, Boolean(s.myInfo)) },
   { key: "meals", views: ["storage"], render: renderMealEvents,
-    of: (s) => sig(s.emails?.updatedAt, (s.mealEvents || []).length, new Date().toDateString()) },
+    of: (s) => sig(mealStamp(), (s.mealEvents || []).length, (s.mealGoogleLeft || []).length, new Date().toDateString()) },
   { key: "timetable", views: ["dashboard"], render: renderTimetable,
     of: (s) => sig(listSig(s.timetable), s.ttShowSat, s.portalDiff?.sig) },
   { key: "demo", render: renderDemoPill,
@@ -8052,6 +8052,8 @@ function bindEvents() {
       const data = await api("/api/gcal/sync", { method: "POST", body: JSON.stringify({}) });
       showToast(`'${data.calendar}' 캘린더에 반영했습니다. ${data.message || ""}`.trim());
       renderGcalStatus(`마지막 동기화: ${data.message || "완료"}`);
+      // 서버가 이때 신청을 푼 밥 행사의 남은 구글 일정도 다시 지운다. 창고의 '남아 있어요' 줄을 맞춘다
+      if ((state.mealGoogleLeft || []).length) loadMealEvents(mealStamp());
     } catch (error) {
       showToast(error.message);
       renderGcalStatus(error.message);
@@ -8966,7 +8968,7 @@ function bindBackup() {
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      const stamp = new Date().toISOString().slice(0, 10);
+      const stamp = ymd(new Date());
       a.href = url;
       a.download = `Daling-설정-${stamp}${withSecrets ? "-비밀번호포함" : ""}.json`;
       a.click();
@@ -9613,7 +9615,10 @@ function bindTimetable() {
       });
       state.timetable = saved.entries || [];
       renderTimetable();
-      showToast(`${saved.saved}개 수업을 넣었습니다. 시간이 어긋나면 눌러서 고쳐 주세요.`);
+      // skipped: 서버가 시간이 맞지 않아 뺀 칸 수. 문장을 통째로 바꿔야 en.json 의 번역 열쇠가 맞는다
+      showToast(saved.skipped
+        ? `${saved.saved}개 수업을 넣고, 시간이 맞지 않는 ${saved.skipped}칸은 뺐습니다.`
+        : `${saved.saved}개 수업을 넣었습니다. 시간이 어긋나면 눌러서 고쳐 주세요.`);
     } catch (error) {
       showToast(error.message);
     }
@@ -9710,6 +9715,19 @@ function bindTimetable() {
       } catch (error) {
         lmsBtn.disabled = false;
         showToast(humanError(error));
+        // 여러 과목을 넣다 멈추면 앞 과목은 들어가 있다. 파일이 놓일 틈을 두고 화면을 서버에 맞춘다.
+        // 넣다 멈춘 것이라 줄어들 수 없다 — 더 적게 오면 아직 못 읽은 것이니 그대로 둔다
+        const had = (state.timetable || []).length;
+        window.setTimeout(() => {
+          api("/api/timetable")
+            .then((data) => {
+              if ((data.entries || []).length < had) return;
+              state.timetable = data.entries;
+              renderTimetable();
+              loadLmsPlan();
+            })
+            .catch(() => {});
+        }, 1500);
       }
       return;
     }
@@ -9729,29 +9747,45 @@ function bindTimetable() {
       courseNo: course.courseNo || "",
       professor: course.professor || "",
     }));
-    // 시간이 겹치는 기존 수업은 새 것으로 대체한다
+    // 시간이 겹치는 기존 수업은 새 것으로 대체한다. 새 수업을 먼저 넣고, 넣기에 성공한 뒤에 겹친 것을 뺀다 — 예전엔 먼저
+    // 지우고 넣어서, 넣기가 거절되면(넣을 수 있는 칸 0) 겹치던 수업만 사라졌다(2차 확인 7)
     const clash = ttConflicts(course.slots);
+    let changed = false;
     try {
-      for (const old of clash) {
-        await api("/api/timetable/delete", {
-          method: "POST",
-          body: JSON.stringify({ id: old.id }),
-        });
-      }
       const saved = await api("/api/timetable/bulk", {
         method: "POST",
         body: JSON.stringify({ entries }),
       });
-      state.timetable = saved.entries || [];
+      changed = true;
+      let latest = saved.entries || [];
+      for (const old of clash) {
+        const res = await api("/api/timetable/delete", {
+          method: "POST",
+          body: JSON.stringify({ id: old.id }),
+        });
+        latest = res.entries || latest;
+      }
+      state.timetable = latest;
       setTtPreview(null);
       renderTimetable();
       showToast(
-        clash.length
-          ? `'${shortText(course.title, 18)}' 추가 · 겹치던 수업 ${clash.length}칸을 통째로 뺐습니다.`
-          : `'${shortText(course.title, 20)}' 추가했습니다.`,
+        saved.skipped
+          ? `'${shortText(course.title, 18)}' 추가 · 시간이 맞지 않는 ${saved.skipped}칸은 뺐습니다.`
+          : clash.length
+            ? `'${shortText(course.title, 18)}' 추가 · 겹치던 수업 ${clash.length}칸을 통째로 뺐습니다.`
+            : `'${shortText(course.title, 20)}' 추가했습니다.`,
       );
     } catch (error) {
-      showToast(error.message);
+      showToast(humanError(error));
+      if (changed) {
+        // 넣은 뒤 겹친 수업을 빼다 멈췄다 — 화면을 서버에 맞춘다
+        api("/api/timetable")
+          .then((data) => {
+            state.timetable = data.entries || [];
+            renderTimetable();
+          })
+          .catch(() => {});
+      }
     }
   });
 }
@@ -11393,16 +11427,45 @@ function bindShuttle() {
    메일이 새로 오면(emails.updatedAt) 다시 받는다. */
 const MEAL_WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
+// 신청을 풀었는데 구글에 남은 일정: 못 지운 까닭마다 다음에 무엇을 할지 (서버 web_ui._meal_google_reason)
+const MEAL_LEFT_TAIL = {
+  offline: "인터넷이 연결되면 다시 지울게요.",
+  notConnected: "구글 계정을 연결하면 다시 지울게요.",
+  reconnect: "구글 계정을 다시 연결하면 지울게요.",
+  otherAccount: "그 일정을 넣은 구글 계정으로 연결하면 지울게요.",
+  appBroken: "앱이 고쳐지면 다시 지울게요.",
+  error: "다음에 다시 지워 볼게요.",
+};
+
+function mealLeftTail(reason) {
+  return MEAL_LEFT_TAIL[reason] || MEAL_LEFT_TAIL.error;
+}
+
+// 목록을 다시 받을 때를 가리는 도장. 보통은 메일이 바뀔 때만 받지만, 구글에 남은 일정이 있는 동안에는 자료 도장(dataStamp)과 날짜도
+// 본다 — 뒤에서 다 지우면 meal_events.json 만 바뀌어, 예전엔 '남아 있어요' 줄이 그대로 남았다(검토 4번)
+function mealStamp() {
+  const left = (state.mealGoogleLeft || []).length;
+  // 날짜도 넣는다: 남은 기록은 행사 30일 뒤에 서버가 목록을 줄 때 접으므로(MEAL_LEFT_KEEP_DAYS), 날이 바뀌면 다시 받아야 줄이 사라진다
+  return `${state.emails?.updatedAt || ""}${left ? `|${state._dataStamp || ""}|${new Date().toDateString()}` : ""}`;
+}
+
 function loadMealEvents(stamp) {
   state.mealEventsLoading = true;
   return api("/api/meal-events")
     .then((res) => {
       state.mealEvents = res.items || [];
+      state.mealEventsFailedAt = 0;
       state.mealGoogleReady = Boolean(res.googleReady);
-      state.mealEventsStamp = stamp;
+      state.mealGoogleLeft = res.googleLeft || [];
+      // 받은 뒤의 남은 개수로 도장을 다시 잡는다 (다 지워졌으면 자료 도장은 더 보지 않는다 — 한 번 더 받지 않게)
+      state.mealEventsStamp = mealStamp();
     })
     .catch(() => {
-      state.mealEvents = state.mealEvents || [];
+      // 15초 쉬었다 다시 부른다. 예전엔 그리자마자 다시 불러, 서버가 꺼진 동안 1초에 200번쯤 물었다.
+      // 받은 적이 없으면 '행사가 없어요' 라고 하지 않는다(renderMealEvents)
+      state.mealEventsFailedAt = Date.now();
+      window.clearTimeout(state.mealEventsTimer);
+      state.mealEventsTimer = window.setTimeout(renderMealEvents, 15100);
     })
     .finally(() => {
       state.mealEventsLoading = false;
@@ -11477,13 +11540,16 @@ function mealCardHtml(it, todayKey) {
 function renderMealEvents() {
   const list = $("#mealList");
   if (!list) return;
-  const stamp = state.emails?.updatedAt || "";
-  if ((state.mealEventsStamp !== stamp || !state.mealEvents) && !state.mealEventsLoading) {
+  const stamp = mealStamp();
+  const resting = Date.now() - (state.mealEventsFailedAt || 0) < 15000;
+  if ((state.mealEventsStamp !== stamp || !state.mealEvents) && !state.mealEventsLoading && !resting) {
     loadMealEvents(stamp);
   }
   const items = state.mealEvents;
   if (!items) {
-    list.innerHTML = '<p class="meal-empty">메일에서 고르는 중이에요.</p>';
+    list.innerHTML = state.mealEventsFailedAt
+      ? '<p class="meal-empty">행사 목록을 불러오지 못했어요. 잠시 뒤 다시 불러올게요.</p>'
+      : '<p class="meal-empty">메일에서 고르는 중이에요.</p>';
     return;
   }
   const now = new Date();
@@ -11499,7 +11565,13 @@ function renderMealEvents() {
         <div class="meal-list-inner">${past.map((it) => mealCardHtml(it, todayKey)).join("")}</div>
       </details>`
     : "";
-  list.innerHTML = upHtml + pastHtml;
+  const left = state.mealGoogleLeft || [];
+  // 까닭이 여럿이면 가장 최근 것으로 다음 할 일을 말한다
+  const latest = left.reduce((a, b) => (String(b.at || "") > String(a?.at || "") ? b : a), null);
+  const leftHtml = left.length
+    ? `<p class="meal-empty meal-google-left" role="status">신청을 푼 행사 ${left.length}개가 구글 캘린더에 남아 있어요. ${escapeHtml(mealLeftTail(latest?.reason))}</p>`
+    : "";
+  list.innerHTML = leftHtml + upHtml + pastHtml;
   const count = $("#mealTabCount");
   if (count) {
     count.textContent = String(upcoming.length);
@@ -11517,9 +11589,14 @@ async function toggleMealRegistered(btn) {
     const res = await api("/api/meal-events/register", { method: "POST", body: JSON.stringify({ id, on: turnOn }) });
     state.mealEvents = res.items || state.mealEvents;
     state.mealGoogleReady = Boolean(res.googleReady);
+    state.mealGoogleLeft = res.googleLeft || [];
     if (turnOn) {
       const where = res.google ? "앱 캘린더와 구글 캘린더에 넣었어요." : "앱 캘린더에 넣었어요.";
       showToast(res.googleMessage ? `${where} 구글 캘린더는 넣지 못했어요: ${humanError(res.googleMessage)}` : where);
+    } else if (res.googleKept) {
+      // 구글 삭제가 실패해도 예전엔 '캘린더에서 뺐어요' 라고 했다(점검 26번). 서버가 기억해 두고 다음에 다시 지운다.
+      // 오류 글을 그대로 붙이면 마침표가 겹치고('…확인해 주세요..') 앱 쪽 문제 글과 말이 부딪쳐, 까닭 종류로 한 줄만 붙인다
+      showToast(`앱 캘린더에서는 뺐지만 구글 캘린더에는 아직 남아 있어요. ${mealLeftTail(res.googleReason)}`);
     } else {
       showToast("신청 표시를 풀고 캘린더에서 뺐어요.");
     }
@@ -11528,7 +11605,7 @@ async function toggleMealRegistered(btn) {
     if (mine) state.myEvents = mine.events || [];
     if (mails && Array.isArray(mails.emails)) {
       state.emails = mails;
-      state.mealEventsStamp = mails.updatedAt || "";
+      state.mealEventsStamp = mealStamp();
     }
   } catch (error) {
     showToast(humanError(error.message));
@@ -11627,8 +11704,8 @@ function bindMyInfo() {
   $("#myInfoConnectButton")?.addEventListener("click", () =>
     myInfoAction("/api/my-info/connect", "로그인 창을 열어요. 창에서 인증을 마쳐 주세요"));
   $("#myInfoRefresh")?.addEventListener("click", () => myInfoAction("/api/my-info/refresh", ""));
-  $("#myInfoDisconnect")?.addEventListener("click", () => {
-    if (!window.confirm(tr("포털 로그인 상태를 지울까요? 모아 둔 정보는 남아요."))) return;
+  $("#myInfoDisconnect")?.addEventListener("click", async () => {
+    if (!(await uiConfirm("포털 로그인 상태를 지울까요? 모아 둔 정보는 남아요.", { title: "포털 연결 끊기", ok: "연결 끊기" }))) return;
     myInfoAction("/api/my-info/disconnect", "포털 연결을 끊었어요");
   });
   $("#myInfoGrid")?.addEventListener("click", (event) => {
@@ -11647,7 +11724,33 @@ function myInfoDay(ymd) {
   return `${d.getMonth() + 1}/${d.getDate()}(${MEAL_WEEKDAYS[d.getDay()]})`;
 }
 
-function myInfoCard(key, title, body, { wide = false, note = "", count = null } = {}) {
+// my_info.json 의 칸 이름 → 화면 이름 (못 가져온 칸을 'grades' 같은 영어로 보여 주지 않게)
+const MYINFO_SECTIONS = {
+  profile: "학적", semesters: "학기 목록", courses: "수강 과목", grades: "성적", gradeWindow: "성적 확인 기간",
+  makeups: "휴강·보강", reservations: "설비 예약", scholarships: "장학금", exams: "시험 시간표",
+  globalPrograms: "해외 프로그램", graduationSimulations: "졸업 시뮬레이션", laborPayments: "인건비 지급",
+};
+const MYINFO_CARD_SECTION = { history: "grades", global: "globalPrograms", graduation: "graduationSimulations", labor: "laborPayments" };
+
+// 옛 값이 남았어도 이번 학기 것이 아니면 보여 줄 것이 없다: '15일 전 값' 아래에 '수강 과목이 없어요' 가 나왔다
+const myInfoOldTerm = (section, rows, term) =>
+  Boolean(state.myInfo?.info?.errors?.[section]) && !(rows || []).some((r) => r.term === term);
+
+// 로그인이 끊겼거나 가져오는 중이면 '다시 가져오기' 단추가 없다 (renderMyInfo)
+function myInfoMissedText() {
+  if (state.myInfo?.job?.running) return "가져오지 못했어요.";
+  return state.myInfo?.connected ? "가져오지 못했어요. '다시 가져오기'를 눌러 주세요." : "가져오지 못했어요. 포털에 다시 연결해 주세요.";
+}
+
+function myInfoCard(key, title, body, { wide = false, note = "", count = null, missed = false } = {}) {
+  // 이번에 못 받은 칸: 전에 받은 값이 있으면 언제 것인지 적고, 없으면 '없어요' 대신 못 가져왔다고 한다
+  const info = state.myInfo?.info || {};
+  const section = MYINFO_CARD_SECTION[key] || key;
+  if (info.errors?.[section]) {
+    const at = info.fetchedAt?.[section];
+    if (at && !missed) body = `<p class="myinfo-flag">이번에 못 가져와서 ${escapeHtml(agoText(at))} 값을 보여 줘요</p>${body}`;
+    else body = myInfoEmpty(myInfoMissedText());
+  }
   return `
     <section class="panel myinfo-card ${wide ? "wide" : ""}" data-myinfo-card="${key}">
       <header class="myinfo-card-head">
@@ -11692,7 +11795,7 @@ function myInfoGradesCard(g, win) {
     .map((t) => `<tr><td>${escapeHtml(t.term)}</td><td>${escapeHtml(creditText(t.earnedCredits))}</td>
       <td class="num">${t.gpa != null ? Number(t.gpa).toFixed(2) : "-"}</td></tr>`)
     .join("");
-  const today = new Date().toISOString().slice(0, 10);
+  const today = ymd(new Date());
   let winNote = "";
   if (win?.from && win.to >= today) {
     winNote = win.openNow
@@ -11715,7 +11818,8 @@ function myInfoGradesCard(g, win) {
 
 function myInfoCoursesCard(courses, term) {
   const now = (courses || []).filter((c) => c.term === term);
-  if (!now.length) return myInfoCard("courses", "이번 학기 수강", myInfoEmpty("수강 과목이 없어요."));
+  if (!now.length) return myInfoCard("courses", "이번 학기 수강", myInfoEmpty("수강 과목이 없어요."),
+    { missed: myInfoOldTerm("courses", courses, term) });
   const total = now.reduce((sum, c) => sum + (Number(c.credits) || 0), 0);
   const rows = now
     .map((c) => `
@@ -11730,9 +11834,10 @@ function myInfoCoursesCard(courses, term) {
     { note: `${term} · ${creditText(total)}`, count: now.length });
 }
 
-function myInfoExamsCard(exams) {
-  const today = new Date().toISOString().slice(0, 10);
+function myInfoExamsCard(exams, term) {
+  const today = ymd(new Date());
   const list = exams || [];
+  if (list.length && myInfoOldTerm("exams", list, term)) return myInfoCard("exams", "시험 시간표", "", { missed: true });
   if (!list.length) return myInfoCard("exams", "시험 시간표", myInfoEmpty("올라온 시험 일정이 없어요."));
   const rows = list
     .map((e) => `
@@ -11782,7 +11887,7 @@ function myInfoScholarCard(rows) {
 
 function myInfoReserveCard(rows) {
   if (!(rows || []).length) return myInfoCard("reservations", "설비 예약", myInfoEmpty("설비 예약이 없어요."));
-  const today = new Date().toISOString().slice(0, 10);
+  const today = ymd(new Date());
   const list = [...rows]
     .sort((a, b) => String(b.date).localeCompare(String(a.date)))
     .slice(0, 6)
@@ -11875,12 +11980,12 @@ function renderMyInfo() {
     return;
   }
   const term = info.semesters?.[0]?.name || "";
-  const errs = Object.keys(info.errors || {});
+  const errs = Object.keys(info.errors || {}).map((k) => tr(MYINFO_SECTIONS[k] || k));
   grid.innerHTML = [
     myInfoProfileCard(info.profile || {}),
     myInfoGradesCard(info.grades, info.gradeWindow),
     myInfoCoursesCard(info.courses, term),
-    myInfoExamsCard(info.exams),
+    myInfoExamsCard(info.exams, term),
     myInfoMakeupsCard(info.makeups),
     myInfoScholarCard(info.scholarships),
     myInfoReserveCard(info.reservations),
@@ -12254,8 +12359,15 @@ function hideLockScreen() {
   else window.setTimeout(finish, 170);
 }
 
-/** 지금 잠근다 (자동 잠금·지금 잠그기·Ctrl+L). tell=false 는 서버가 먼저 잠겼다고 알려 온 때 */
-function lockApp({ tell = true } = {}) {
+/** 지금 잠근다 (자동 잠금·지금 잠그기·Ctrl+L). tell=false 는 서버가 먼저 잠겼다고 알려 온 때. idle=true 는 자동 잠금 */
+function lockApp({ tell = true, idle = false } = {}) {
+  if (tell && appLock.needsNewPin) {
+    // 잠금 정보가 깨져 서버가 잠그지 않는 상태(needsNewPin)면 판을 띄웠다 닫지 않고 먼저 묻는다
+    api("/api/lock/lock", lockPost({}))
+      .then((r) => (r.ok ? lockApp({ tell: false }) : lockRefused(r, idle)))
+      .catch(() => {});
+    return;
+  }
   if (appLock.flow) endLockFlow(false);
   if (!appLock.locked) appLock.relocked = true;
   appLock.locked = true;
@@ -12263,10 +12375,33 @@ function lockApp({ tell = true } = {}) {
   if (tell) {
     api("/api/lock/lock", lockPost({}))
       .then((r) => {
-        if (!r.ok) unlockDone(); // 그사이 다른 곳에서 잠금을 껐다
+        if (r.ok) return refreshLockStatus(); // 잠그면 서버가 방금 계정으로 풀었다는 표시(skipCurrent)를 끝낸다
+        unlockDone(); // 그사이 다른 곳에서 잠금을 껐거나, 잠금 정보가 깨져 서버가 잠그지 않았다
+        lockRefused(r, idle);
       })
       .catch(() => {});
   }
+}
+
+/** 서버가 잠그지 않았다. 예전엔 판이 0.2초 보였다 말없이 닫혀 잠긴 줄 알았다(2026-12-23 2차 확인 1) — 까닭을 알린다.
+    자동 잠금이면 자리를 비운 사람이 못 보므로 돌아와 손을 댈 때 알린다(appLock.idleNote) */
+function lockRefused(r, idle = false) {
+  if ("needsNewPin" in r) appLock.needsNewPin = Boolean(r.needsNewPin);
+  paintLockCard();
+  const text = tr(r.message || "앱 잠금이 꺼져 있어요.");
+  if (idle) {
+    appLock.idleNote = text;
+    appLock.lastInput = Date.now(); // 정한 시간마다 한 번만 다시 묻는다
+  } else {
+    showToast(text);
+  }
+  api("/api/lock").then(applyLockStatus).catch(() => {});
+}
+
+/** 서버의 잠금 상태를 다시 받는다. skipCurrent·canReset 은 잠그고 풀 때마다 바뀌어, 예전 값을 쓰면 화면은 지금 비밀번호 없이
+    바꾸게 하는데 서버는 거절했다(2026-12-23 3차 확인 4) */
+function refreshLockStatus() {
+  return api("/api/lock").then(applyLockStatus).catch(() => {});
 }
 
 function unlockDone() {
@@ -12275,6 +12410,7 @@ function unlockDone() {
   appLock.lastInput = Date.now();
   hideLockScreen();
   appLock.waiters.splice(0).forEach((resolve) => resolve());
+  refreshLockStatus();
   if (appLock.relocked) {
     // 잠가 둔 사이 바뀐 것(새 메일·작업 끝)을 바로 받는다. 켤 때 잠금은 첫 화면 요청들이 기다렸다가 간다
     appLock.relocked = false;
@@ -12375,12 +12511,26 @@ async function lockSubmit() {
   }
 }
 
-/** 설정에서 여는 흐름: on(새로 정하기) · change(지금 → 새 → 한 번 더) · off(지금). 끝나면 true/false */
+/** 설정에서 여는 흐름: on(새로 정하기) · change(지금 → 새 → 한 번 더) · off(지금). 끝나면 true/false.
+    appLock.skipCurrent(잠금 정보가 깨졌거나 방금 '잊었어요' 로 풀었는데 파일이 남음)면 지금 비밀번호를 묻지 않는다 */
 function lockFlow(kind) {
   if (appLock.flow) return Promise.resolve(false);
+  const skip = kind !== "on" && appLock.skipCurrent;
+  if (skip && kind === "off") {
+    return api("/api/lock/off", lockPost({ current: "" }))
+      .then((r) => {
+        if (!r.ok) throw new Error(r.message || "앱 잠금을 끄지 못했어요.");
+        applyLockStatus(r);
+        return true;
+      })
+      .catch((error) => {
+        showToast(humanError(error));
+        return false;
+      });
+  }
   return new Promise((resolve) => {
     appLock.flow = { kind, current: "", first: "", resolve };
-    showLockScreen(kind === "on" ? "new" : "current");
+    showLockScreen(kind === "on" || skip ? "new" : "current");
   });
 }
 
@@ -12393,17 +12543,32 @@ function endLockFlow(ok, status) {
 }
 
 function openLockForgot() {
-  const can = appLock.canReset;
   $("#lockPad").hidden = true;
   $("#lockDots").hidden = true;
   $("#lockForgot").hidden = false;
   $("#lockSub").textContent = tr("비밀번호를 잊었나요?");
+  lockMessage("");
+  paintLockForgot();
+  // 켠 뒤에 저장한 학교 비밀번호는 처음 받은 상태에 없다 — 열 때 다시 묻는다(3차 확인 4)
+  const before = appLock.canReset;
+  refreshLockStatus().then(() => {
+    if (appLock.locked && !appLock.enabled) {
+      // 다른 창에서 이미 잠금을 껐다. 예전엔 '저장된 비밀번호가 없어' 라고 막다른 안내를 했다
+      closeLockForgot();
+      unlockDone();
+      return;
+    }
+    if (!$("#lockForgot").hidden && appLock.canReset !== before) paintLockForgot();
+  });
+}
+
+function paintLockForgot() {
+  const can = appLock.canReset;
   $("#lockForgotText").textContent = can
     ? tr("앱에 저장된 학교 메일 비밀번호를 넣으면 잠금이 꺼져요.")
     : tr("앱에 저장된 학교 계정 비밀번호가 없어 여기서는 풀 수 없어요.");
   $("#lockForgotInput").hidden = !can;
   $("#lockForgotSubmit").hidden = !can;
-  lockMessage("");
   if (can) $("#lockForgotInput").focus();
 }
 
@@ -12433,10 +12598,11 @@ async function submitLockForgot(event) {
       return;
     }
     input.value = "";
-    appLock.enabled = false;
-    paintLockCard();
+    // 풀었지만 잠금 파일을 못 지우면 서버는 enabled:true 와 까닭(message)을 준다. 예전엔 그래도 '껐어요' 라고 해서
+    // 안내대로 새로 정하면 '지금 비밀번호가 맞지 않아요' 였다(2차 확인 2). 그때는 지금 비밀번호 없이 새로 정한다(skipCurrent)
+    applyLockStatus(r);
     unlockDone();
-    showToast(tr("앱 잠금을 껐어요. 설정에서 새 비밀번호를 정할 수 있어요."));
+    showToast(r.enabled ? tr(r.message || "잠금은 풀었어요.") : tr("앱 잠금을 껐어요. 설정에서 새 비밀번호를 정할 수 있어요."));
   } catch (error) {
     lockMessage(humanError(error));
   } finally {
@@ -12450,6 +12616,8 @@ function applyLockStatus(s) {
   if ("enabled" in s) appLock.enabled = Boolean(s.enabled);
   if (s.idleMinutes != null) appLock.idle = Number(s.idleMinutes) || 0;
   if ("canReset" in s) appLock.canReset = Boolean(s.canReset);
+  if ("needsNewPin" in s) appLock.needsNewPin = Boolean(s.needsNewPin);
+  if ("skipCurrent" in s) appLock.skipCurrent = Boolean(s.skipCurrent);
   paintLockCard();
 }
 
@@ -12460,6 +12628,18 @@ function paintLockCard() {
   $("#lockEnabled").checked = appLock.enabled;
   $("#lockOptions").hidden = !appLock.enabled;
   $("#lockIdle").value = String(appLock.idle);
+  // 잠금이 켜진 것처럼 보이는데 실제로는 잠그지 않는 때(needsNewPin)·지금 비밀번호 없이 바꿀 수 있는 때를 카드에 적는다
+  const note = $("#lockCardText");
+  if (note) {
+    const text = !appLock.enabled
+      ? tr("켤 때마다 네 자리 비밀번호를 물어요")
+      : appLock.needsNewPin
+        ? tr("잠금 정보를 읽지 못해 지금은 잠그지 않아요. '바꾸기' 에서 네 자리를 새로 정해 주세요.")
+        : appLock.skipCurrent
+          ? tr("'바꾸기' 에서 지금 비밀번호 없이 새로 정할 수 있어요.")
+          : tr("켤 때마다 네 자리 비밀번호를 물어요");
+    if (note.textContent !== text) note.textContent = text;
+  }
 }
 
 function initAppLock() {
@@ -12546,11 +12726,18 @@ function initAppLock() {
 
   // 자동 잠금: 마우스·키보드를 정한 시간 동안 안 쓰면. 창을 내려 두면 타이머가 늦게 돌 수 있어 돌아올 때도 본다
   ["pointerdown", "keydown", "wheel", "mousemove", "touchstart"].forEach((type) =>
-    window.addEventListener(type, () => (appLock.lastInput = Date.now()), { passive: true, capture: true }),
+    window.addEventListener(type, () => {
+      appLock.lastInput = Date.now();
+      if (appLock.idleNote) {
+        // 자리를 비운 사이 자동 잠금이 거절됐다 — 돌아와 손을 댈 때 알린다
+        showToast(appLock.idleNote);
+        appLock.idleNote = "";
+      }
+    }, { passive: true, capture: true }),
   );
   const idleCheck = () => {
     if (!appLock.enabled || appLock.locked || appLock.flow || !appLock.idle) return;
-    if (Date.now() - appLock.lastInput >= appLock.idle * 60 * 1000) lockApp();
+    if (Date.now() - appLock.lastInput >= appLock.idle * 60 * 1000) lockApp({ idle: true });
   };
   window.setInterval(idleCheck, 15 * 1000);
   document.addEventListener("visibilitychange", idleCheck);
@@ -16107,13 +16294,17 @@ function appDialog({
     const dlg = document.createElement("dialog");
     dlg.className = "app-dialog";
     let result = null;
+    // 화면 읽기 프로그램이 창을 열 때 제목과 글을 읽게
+    const uid = `appDialog${(appDialog.seq = (appDialog.seq || 0) + 1)}`;
+    if (title) dlg.setAttribute("aria-labelledby", `${uid}Title`);
+    if (message) dlg.setAttribute("aria-describedby", `${uid}Text`);
     const head = title
       ? `<div class="app-dialog-head">
            ${icon ? `<span class="app-dialog-icon${danger ? " danger" : ""}">${iconHtml(icon)}</span>` : ""}
-           <h2>${escapeHtml(title)}</h2>
+           <h2 id="${uid}Title">${escapeHtml(title)}</h2>
          </div>`
       : "";
-    const msg = message ? `<p class="app-dialog-msg">${escapeHtml(message)}</p>` : "";
+    const msg = message ? `<p class="app-dialog-msg" id="${uid}Text">${escapeHtml(message)}</p>` : "";
     const field = input
       ? `<input class="app-dialog-input" type="${escapeHtml(input.type || "text")}"
            value="${escapeHtml(input.value ?? "")}" placeholder="${escapeHtml(input.placeholder || "")}" />`

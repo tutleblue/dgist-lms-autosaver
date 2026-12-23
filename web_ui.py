@@ -194,7 +194,7 @@ def read_json(path: Path, fallback: Any) -> Any:
     try:
         with path.open("r", encoding="utf-8-sig") as file:
             return json.load(file)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: JSON 이 아님·UTF-8 이 아님(한글 중간에서 잘림 — 예전엔 그 화면·문제 점검이 500 으로 멈춤)
         return fallback
 
 
@@ -262,8 +262,143 @@ def read_legacy_config() -> dict[str, Any]:
     return values
 
 
-def read_config(workspace: UserWorkspace) -> dict[str, Any]:
-    data = read_json(workspace.config_path, {})
+def _read_text_retry(path: Path, tries: int = 4, delay: float = 0.05) -> str:
+    """파일을 글로 읽는다. 다른 프로그램(백신·동시에 바꿔 끼우는 쓰기)이 잠깐 잡아 OSError 가 나면 몇 번 다시 읽는다.
+    끝까지 못 열면 OSError 그대로(없는 파일은 FileNotFoundError). UTF-8 이 아니면 UnicodeDecodeError(ValueError)."""
+    for attempt in range(tries):
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(delay)
+    raise OSError(str(path))  # tries < 1 일 때만 (화면에 나가지 않는 글)
+
+
+def _read_config_file(path: Path) -> tuple[dict[str, Any], bool]:
+    """config.json 을 읽어 (값, 깨졌는지) 를 준다. 없으면 ({}, False). 몇 번 다시 읽어도 못 열면 OSError 그대로.
+
+    read_json 은 깨진 파일을 없는 파일처럼 빈 값으로 주고, 한글 글자 중간에서 잘린 파일(UTF-8 이 아님)은 예외를 그대로
+    올려 설정 저장·읽기가 500 으로 막혔다(2026-12-22 점검 25 재현). 깨졌는지 알아야 덮기 전에 남겨 둘 수 있다(save_config_dict).
+    """
+    try:
+        data = json.loads(_read_text_retry(path))
+    except FileNotFoundError:
+        return {}, False
+    except ValueError:  # JSON 이 아님·UTF-8 이 아님
+        return {}, True
+    return (data, False) if isinstance(data, dict) else ({}, True)
+
+
+def _read_config_quiet(path: Path) -> dict[str, Any]:
+    """읽기만 하는 곳(화면·상태 확인): 못 열거나 깨졌으면 빈 값."""
+    try:
+        return _read_config_file(path)[0]
+    except OSError:
+        return {}
+
+
+def _keep_broken_copy(path: Path) -> Path:
+    """깨진 데이터 파일을 덮거나 지우기 전에 옆에 그대로 남긴다(<이름>.broken-<시각>). 같은 초에 또 깨져도 앞 사본을 덮지 않는다."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = path.with_name(f"{path.name}.broken-{stamp}")
+    n = 2
+    while target.exists():
+        target = path.with_name(f"{path.name}.broken-{stamp}-{n}")
+        n += 1
+    shutil.copy2(path, target)
+    return target
+
+
+# ----- 사용자가 만든 자료 파일(시간표·내 일정, 밥 행사도 쓸 수 있게) 고쳐 쓰기 -----
+# read_json 은 깨진 파일(JSON·UTF-8 아님)을 빈 값으로 준다. 그 빈 값에 한 칸을 더해 그대로 쓰면 남아 있던 내용이 사본 없이
+# 사라졌다(2026-12-23 2차 확인 4: 한글 중간에서 잘린 timetable.json·my_events.json → 수업 하나 넣자 앞 과목이 사라짐. 예전엔
+# UnicodeDecodeError 로 400 이라 원본은 남았다. JSON 만 깨진 경우는 전부터 덮었다). 고쳐 쓰는 곳은 아래 셋을 쓴다:
+#   with user_data_lock(path): data = load_user_data(path, []) … save_user_data(path, data)
+USER_DATA_OPEN_FAIL = "자료 파일을 열지 못해 저장하지 않았어요. 잠시 뒤 다시 해 주세요."
+USER_DATA_KEEP_FAIL = "깨진 자료 파일을 따로 남기지 못해 저장하지 않았어요. 잠시 뒤 다시 해 주세요."
+_user_data_locks: dict[str, threading.RLock] = {}
+_user_data_locks_guard = threading.Lock()
+
+
+def user_data_lock(path: Path) -> threading.RLock:
+    """자료 파일 하나의 읽기부터 쓰기까지를 한 줄로 세우는 잠금(같은 파일이면 같은 잠금). 예전엔 0.01초 안에 두 저장이
+    겹치면 한쪽이 사라졌다(내 일정, 2차 확인 4)."""
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _user_data_locks_guard:
+        return _user_data_locks.setdefault(key, threading.RLock())
+
+
+def load_user_data(path: Path, fallback: Any) -> Any:
+    """고쳐 쓰려고 읽는다. 없거나 깨졌으면(JSON·UTF-8 아님·모양이 fallback 과 다름) fallback — 깨진 원본은 save_user_data 가
+    덮기 전에 남긴다. 잠깐 못 열면 몇 번 다시 읽고, 끝내 못 열면 ValueError(못 읽은 채 빈 값에 고쳐 쓰지 않게)."""
+    try:
+        data = json.loads(_read_text_retry(path))
+    except FileNotFoundError:
+        return fallback
+    except OSError as exc:
+        raise ValueError(USER_DATA_OPEN_FAIL) from exc
+    except ValueError:
+        return fallback
+    return data if isinstance(data, type(fallback)) else fallback
+
+
+def save_user_data(path: Path, data: Any) -> None:
+    """자료 파일을 쓴다(atomic). 지금 파일이 깨졌으면(JSON·UTF-8 아님·모양이 data 와 다름) <이름>.broken-<시각> 으로 남긴 뒤 쓰고,
+    남기지 못하거나 파일을 열지 못하면 쓰지 않는다(ValueError)."""
+    with user_data_lock(path):
+        try:
+            broken = not isinstance(json.loads(_read_text_retry(path)), type(data))
+        except FileNotFoundError:
+            broken = False
+        except OSError as exc:
+            raise ValueError(USER_DATA_OPEN_FAIL) from exc
+        except ValueError:
+            broken = True
+        if broken:
+            try:
+                _keep_broken_copy(path)
+            except OSError as exc:
+                raise ValueError(USER_DATA_KEEP_FAIL) from exc
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:  # 예전엔 'WinError 5 … 파일 전체 경로' 가 그대로 알림에 떴다
+            raise ValueError(USER_DATA_OPEN_FAIL) from exc
+
+
+def _keep_broken_config(path: Path) -> None:
+    """깨진 config.json 을 덮기 전에 옆에 그대로 남긴다(config.json.broken-<시각>). 남기지 못하면 저장하지 않는다 —
+    잠깐 못 읽은 멀쩡한 파일일 수도 있어서, 사본 없이 덮으면 계정 값을 되살릴 길이 없다."""
+    try:
+        _keep_broken_copy(path)
+    except OSError as exc:
+        raise ValueError(CONFIG_OPEN_FAIL) from exc
+
+
+CONFIG_OPEN_FAIL = "설정 파일을 열지 못해 저장하지 않았어요. 잠시 뒤 다시 해 주세요."
+EXPORT_OPEN_FAIL = "설정 파일을 열지 못해 내보내지 않았어요. 잠시 뒤 다시 해 주세요."
+EXPORT_BROKEN = "설정 파일이 깨져 내보내지 않았어요. 설정에서 계정을 다시 넣은 뒤 내보내 주세요."
+EXPORT_EVENTS_BROKEN = "내 일정 파일이 깨져 내보내지 않았어요. 캘린더에서 일정을 하나 저장한 뒤 다시 내보내 주세요."
+EXPORT_SELECTION_BROKEN = "과목 선택 파일이 깨져 내보내지 않았어요. 과목 선택을 한 번 바꿔 저장한 뒤 다시 내보내 주세요."
+# config.json 을 읽고-고치고-쓰는 곳(write_config·import_settings·save_config_dict)을 한 줄로 세운다. 저장끼리 겹치면
+# 한쪽이 바꿔 끼우는 순간 다른 쪽 읽기가 실패해 빈 설정에서 출발할 수 있었다(2026-12-23 검토 6). 네트워크 왕복이 없어 금방 끝난다
+_config_write_lock = threading.RLock()
+
+
+def read_config(workspace: UserWorkspace, strict: bool = False) -> dict[str, Any]:
+    """설정(비밀 항목은 풀어서). strict=True 는 저장하려고 읽을 때: 몇 번 다시 읽어도 못 열면 빈 값 대신 ValueError —
+    예전엔 저장 순간 잠깐 못 읽으면 빈 설정에 바꾼 칸만 얹어 써서 메일·LMS 계정이 사라졌다(검토 6 재현: 첫 읽기 1번 실패 → 세 값 빈 값).
+    깨진 파일(JSON·UTF-8 아님)은 strict 여도 빈 값으로 읽힌다 — 덮기 전에 save_config_dict 가 원본을 남긴다."""
+    if strict:
+        try:
+            data, _broken = _read_config_file(workspace.config_path)
+        except OSError as exc:
+            raise ValueError(CONFIG_OPEN_FAIL) from exc
+    else:
+        data = _read_config_quiet(workspace.config_path)
     if isinstance(data, dict) and data:
         # 저장된 비밀 항목은 암호문이므로 읽을 때 풀어 준다.
         # (평문으로 저장된 예전 설정도 그대로 통과한다)
@@ -347,7 +482,13 @@ def _merge_cloud_save(existing: dict[str, Any], incoming: Any) -> dict[str, dict
 
 
 def write_config(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
-    existing = read_config(workspace)
+    """설정 화면 저장. 못 읽은 설정 위에 쓰지 않게 읽기부터 쓰기까지 한 잠금 안에서(_config_write_lock)."""
+    with _config_write_lock:
+        return _write_config(workspace, payload)
+
+
+def _write_config(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
+    existing = read_config(workspace, strict=True)
 
     def field(key: str, existing_name: str, default: str = "", secret: bool = False) -> str:
         value = str(payload.get(key, "")).strip()
@@ -455,8 +596,14 @@ def write_config(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str,
         values[key] = ""
 
     save_config_dict(workspace, values, cleared=tuple(cleared))
-    Path(download_path).mkdir(parents=True, exist_ok=True)
-    ensure_data_files(workspace)
+    try:
+        Path(download_path).mkdir(parents=True, exist_ok=True)
+        ensure_data_files(workspace)
+    except OSError as exc:
+        # 저장은 됐다. 받는 폴더가 지금 없는 드라이브(빠진 USB·다른 PC 백업의 경로)여도 저장 실패로 내지 않는다 — 예전엔 여기서
+        # 예외가 나 /api/config 가 저장하고도 500 이었고, '하루 한 번 동기화' 는 설정만 바뀌고 예약은 그대로였다(2차 확인 5).
+        # 폴더는 동기화가 자료를 받을 때 다시 만든다
+        print(f"[설정] 받는 폴더를 만들지 못했습니다: {type(exc).__name__}")
     return values
 
 
@@ -465,13 +612,24 @@ def save_config_dict(workspace: UserWorkspace, values: dict[str, Any], cleared: 
 
     cleared: 사용자가 '지우기' 를 누른 비밀 항목. 이것만 빈 값으로 저장하고 키체인에서도 뺀다.
     """
+    with _config_write_lock:
+        _save_config_dict(workspace, values, cleared)
+
+
+def _save_config_dict(workspace: UserWorkspace, values: dict[str, Any], cleared: tuple[str, ...]) -> None:
+    try:
+        raw_before, broken = _read_config_file(workspace.config_path)
+    except OSError as exc:
+        # 다른 프로그램이 잠깐 잡고 있는 멀쩡한 파일일 수 있다. 예전엔 이때도 빈 값 위에 덮어썼다
+        raise ValueError(CONFIG_OPEN_FAIL) from exc
+    if broken:
+        # 깨진 설정 위에 그대로 쓰면 남아 있던 계정 값까지 빈 값으로 덮였다(2026-12-22 점검 25 재현: 메일·비밀번호·LMS 아이디를
+        # 저장한 파일을 절반으로 자르고 예약 시각만 저장 → 200, 세 값이 모두 빈 값, 폴더엔 config.json 하나). 먼저 남겨 둔다
+        _keep_broken_config(workspace.config_path)
     try:
         before = read_config(workspace) if workspace.config_path.exists() else {}
-        raw_before = read_json(workspace.config_path, {}) if workspace.config_path.exists() else {}
     except Exception:
-        before, raw_before = {}, {}
-    if not isinstance(raw_before, dict):
-        raw_before = {}
+        before = {}
     to_write = dict(values)
     for key in SECRET_KEYS:
         raw = str(to_write.get(key, "") or "")
@@ -485,8 +643,11 @@ def save_config_dict(workspace: UserWorkspace, values: dict[str, Any], cleared: 
         # 이미 암호문이면 그대로 두고, 평문이면 암호화
         if raw and not raw.startswith(_SECRET_PREFIXES):
             to_write[key] = dpapi_protect(raw, key)
-        elif not raw and _use_keychain():
-            # 설정에서 지운 비밀 값은 키체인에서도 뺀다 (config.json 만 비우면 키체인에 남는다)
+        elif not raw and _use_keychain() and key in cleared:
+            # 설정에서 '지우기' 를 누른 비밀 값만 키체인에서도 뺀다 (config.json 만 비우면 키체인에 남는다).
+            # 표시가 있던 항목은 위에서 표시를 그대로 두므로, 여기 오는 빈 값은 지운 것 아니면 처음부터 없던 것이다.
+            # 예전엔 빈 값이면 모두 뺐다 — 깨진 설정을 한 번 저장하면 표시 없는 파일이 되고, 두 번째 저장에서 키체인의
+            # 비밀번호 5개가 모두 지워졌다(2026-12-23 검토 7 흉내). '학교 메일 비밀번호 지우기' 한 번에도 5개를 다 뺐다
             try:
                 secret_store.forget(key)
             except Exception:
@@ -2135,10 +2296,418 @@ def _meal_state_path(workspace: UserWorkspace) -> Path:
     return workspace.root / "meal_events.json"
 
 
-def read_meal_state(workspace: UserWorkspace) -> dict[str, Any]:
-    data = read_json(_meal_state_path(workspace), {})
+def read_meal_state(workspace: UserWorkspace, strict: bool = False) -> dict[str, Any]:
+    """신청 기록. strict=True 는 고쳐 쓰거나 켜고 끄려고 읽을 때: 못 열면 ValueError — 예전엔 다른 프로그램이 잠깐 잡은 파일을
+    빈 기록으로 보고 덮어 앞서 한 신청이 모두 사라졌다(2026-12-23 3차 확인). 화면에 보여 줄 때는 못 열면 빈 값."""
+    try:
+        data = load_user_data(_meal_state_path(workspace), {})
+    except ValueError:
+        if strict:
+            raise
+        data = {}
     reg = data.get("registered") if isinstance(data, dict) else None
-    return {"registered": {k: v for k, v in (reg or {}).items() if isinstance(v, dict)}}
+    # googleLeft: 신청을 풀었지만 구글 캘린더에서는 못 지운 일정
+    #   {행사 id: {calendar, calendarId, eventKey, mailIds, title, date, at, reason}}.
+    # 예전엔 삭제가 실패해도(인터넷 끊김·구글 연결 끊음) 기록을 지워 앱에서 다시 지울 길이 없었다(점검 26번).
+    left = data.get("googleLeft") if isinstance(data, dict) else None
+    return {
+        "registered": {k: v for k, v in (reg or {}).items() if isinstance(v, dict)},
+        "googleLeft": {k: v for k, v in (left or {}).items() if isinstance(v, dict)},
+    }
+
+
+def _write_meal_state(workspace: UserWorkspace, state: dict[str, Any]) -> None:
+    body = {"registered": state.get("registered") or {}}
+    if state.get("googleLeft"):
+        body["googleLeft"] = state["googleLeft"]
+    save_user_data(_meal_state_path(workspace), body)  # 깨진 파일은 .broken-<시각> 으로 남긴 뒤 쓴다
+
+
+def _meal_update_state(workspace: UserWorkspace, change: Any) -> None:
+    """파일을 이 자리에서 다시 읽어 change 로 고치고, 고친 것이 있을 때만 쓴다.
+    구글을 부른 뒤에 쓸 때 쓴다: 그사이 다른 프로세스(하루 한 번 동기화)나 다른 요청이 넣은 신청을 옛 내용으로 덮지 않게.
+    구글은 이 잠금 밖에서 부른다 — 예전엔 잠금을 쥔 채 불러, 구글이 느리면 신청 단추가 남은 수만큼 묶였다."""
+    with _meal_state_lock:
+        state = read_meal_state(workspace, strict=True)
+        if change(state):
+            _write_meal_state(workspace, state)
+
+
+def _meal_state_now(workspace: UserWorkspace) -> dict[str, Any]:
+    """켜고 끄기 시작할 때 읽는 기록. 다른 단추가 파일을 바꿔 끼우는 순간과 겹치지 않게 같은 잠금 안에서 읽는다 —
+    예전엔 그 순간을 빈 기록으로 봐서 '풀었어요' 인데 신청이 그대로 남았다(3차 확인)."""
+    with _meal_state_lock:
+        return read_meal_state(workspace, strict=True)
+
+
+def _meal_my_event_id(workspace: UserWorkspace, item_id: str) -> str:
+    """이 행사로 내 일정에 이미 들어 있는 일정 id. 기록 파일이 깨졌거나 기록만 못 쓴 뒤 다시 누르면 내 일정이 둘이 됐다."""
+    if not item_id:
+        return ""
+    events = get_my_events(workspace, strict=True)["events"]
+    return next((str(e["id"]) for e in events if str(e.get("mealKey") or "") == item_id[:40]), "")
+
+
+# 못 지운 까닭. 화면이 종류마다 다음에 무엇을 할지 한 줄로 알린다(web/app.js MEAL_LEFT_TAIL).
+# 이 종류가 한 번 나면 다른 일정도 같은 까닭으로 실패하므로 그 차례는 거기서 멈춘다(구글이 응답하지 않을 때 남은 수만큼 기다리지 않게).
+_MEAL_STOP_REASONS = {"offline", "notConnected", "reconnect", "appBroken", "server"}
+
+
+def _google_error_text(exc: BaseException) -> str:
+    """캘린더 단추가 보일 글. 앱의 구글 프로젝트가 지워진 403 은 HttpError 원문(영어·주소) 대신 사람 말로."""
+    from calendar_sync import GOOGLE_APP_BROKEN, google_app_broken
+
+    return GOOGLE_APP_BROKEN if google_app_broken(exc) else str(exc)
+
+
+def _meal_google_reason(exc: BaseException) -> str:
+    """구글 오류를 짧은 종류로: offline · reconnect · server · otherAccount · appBroken · error."""
+    import calendar_sync
+
+    text = str(exc)
+    low = text.lower()
+    broken = calendar_sync.google_app_broken
+    if broken(exc) or "앱 쪽 문제" in text:
+        return "appBroken"
+    try:
+        from google.auth.exceptions import RefreshError, TransportError
+    except ImportError:  # pragma: no cover
+        RefreshError = TransportError = ()  # type: ignore[assignment]
+    if TransportError and isinstance(exc, TransportError):
+        return "offline"
+    if RefreshError and isinstance(exc, RefreshError) and (
+        getattr(exc, "retryable", False)
+        or any(key in low for key in ("internal_failure", "temporarily_unavailable"))
+        or not low.strip() or low.lstrip().startswith("<")  # 502·503 을 HTML 이나 빈 답으로 줄 때
+    ):
+        return "server"  # 구글 토큰 서버가 잠깐 아픈 것. 예전엔 '다시 연결하면' 이라고 안내했다
+    if (RefreshError and isinstance(exc, RefreshError)) or "인증이 만료" in text:
+        return "reconnect"
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    if status is not None:
+        status = int(status)
+        if status == 401:
+            return "reconnect"
+        if status == 404:
+            return "otherAccount"
+        return "error"
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)) or any(
+        key in exc.__class__.__name__ for key in ("ServerNotFound", "Timeout")
+    ):
+        return "offline"
+    return "error"
+
+
+def _meal_find_calendar(service, info: dict[str, Any], fallback_name: str) -> str:
+    """지울 일정이 있는 캘린더 id. 지금 연결된 계정에서 못 찾으면 ''. 찾기만 하고 새로 만들지 않는다.
+
+    예전엔 calendar_sync.delete_meal_event 가 find_or_create_calendar 로 지웠다. 다른 구글 계정으로 연결했거나 전용 캘린더를
+    지운 뒤면 빈 캘린더를 새로 만들고 '0개 지움' 을 성공으로 쳐서, 원래 계정의 일정은 남고 기록만 사라졌다(검토 1번).
+    신청할 때 적어 둔 캘린더 id 로 찾는다. id 가 없는 예전 기록(1.12.69 까지)은 이름으로 찾는다.
+    계정을 refresh_token 으로 가리지 않는다: 같은 계정으로 다시 연결해도 토큰이 바뀌어, 정작 지워야 할 때 못 지운다."""
+    calendar_id = str(info.get("calendarId") or "")
+    if calendar_id:
+        try:
+            # 좁은 권한(app.created)에서도 되는 호출로 본다 (calendar_sync._can_use_calendar 와 같다)
+            service.events().list(calendarId=calendar_id, maxResults=1, fields="items(id)").execute()
+            return calendar_id
+        except Exception as exc:
+            if str(getattr(getattr(exc, "resp", None), "status", "")) in ("403", "404", "410"):
+                return ""
+            raise
+    name = str(info.get("calendar") or fallback_name).strip()
+    page_token = None
+    while True:
+        resp = service.calendarList().list(pageToken=page_token, minAccessRole="writer").execute()
+        for entry in resp.get("items", []):
+            if (entry.get("summary") or "").strip() == name:
+                return str(entry["id"])
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            return ""
+
+
+def _meal_google_delete(
+    workspace: UserWorkspace, event_key: str, info: dict[str, Any], fallback_name: str
+) -> tuple[bool, str, str]:
+    """구글 캘린더에서 신청 일정을 지운다. (지웠나, 못 지운 까닭, 지운 캘린더 id).
+    캘린더는 있는데 일정이 없으면 이미 지운 것이라 성공이다."""
+    if not _google_calendar_ready(workspace):
+        return False, "notConnected", ""
+    try:
+        import calendar_sync
+
+        service = calendar_sync.get_calendar_service(str(workspace.token_path))
+        calendar_id = _meal_find_calendar(service, info, fallback_name)
+        if not calendar_id:
+            # 넣기 응답을 못 받아 '넣었을지 모름'(maybe)으로 적어 둔 것인데 그 캘린더조차 없으면 넣힌 일정도 없다
+            if info.get("maybe") and not info.get("calendarId"):
+                return True, "", ""
+            return False, "otherAccount", ""
+        for old in calendar_sync._find_by_key(service, calendar_id, calendar_sync.meal_event_key(event_key)):
+            try:
+                service.events().delete(calendarId=calendar_id, eventId=old["id"]).execute()
+            except Exception as exc:
+                if str(getattr(getattr(exc, "resp", None), "status", "")) not in ("404", "410"):  # 그사이 지워졌으면 됐다
+                    raise
+        return True, "", calendar_id
+    except Exception as exc:
+        return False, _meal_google_reason(exc), ""
+
+
+def _meal_left_match(left: dict[str, Any], item_id: str, mail_ids: Any, calendar_id: str = "") -> str:
+    """못 지운 기록 중 이 행사의 것. 재공지로 행사 id 가 바뀌어도 메일 id 가 겹치면 같은 행사다 (_meal_registered_key 와 같다).
+    두 계정에 하나씩 남았으면(_meal_left_put) 지금 캘린더의 것을 먼저 고른다."""
+    ids = {str(i) for i in mail_ids or []}
+    hits = [
+        key
+        for key, entry in left.items()
+        if key == item_id or key.split("#", 1)[0] == item_id or ids & {str(i) for i in entry.get("mailIds") or []}
+    ]
+    if calendar_id:
+        for key in hits:
+            if str(left[key].get("calendarId") or "") == calendar_id:
+                return key
+    return hits[0] if hits else ""
+
+
+def _meal_left_put(left: dict[str, Any], key: str, record: dict[str, Any]) -> str:
+    """못 지운 기록을 넣는다. 같은 행사가 다른 캘린더(다른 구글 계정)에도 남아 있으면 덮지 않고 '<id>#2' 로 따로 둔다.
+    예전엔 A 계정에 남은 채 B 계정에서 신청·풀기를 하면 열쇠가 같아 A 기록이 사라졌다(검토 10번)."""
+    calendar_id = str(record.get("calendarId") or "")
+    slot, n = key, 1
+    while slot in left and str(left[slot].get("calendarId") or "") != calendar_id:
+        n += 1
+        slot = f"{key}#{n}"
+    left[slot] = record
+    return slot
+
+
+def _meal_left_record(google: dict[str, Any], entry: dict[str, Any], event_key: str, reason: str, fallback_name: str) -> dict[str, Any]:
+    record = {
+        "calendar": google.get("calendar") or fallback_name,
+        "calendarId": google.get("calendarId", ""),
+        "eventKey": event_key,
+        "mailIds": list(entry.get("mailIds") or []),
+        "title": entry.get("title", ""),
+        "date": entry.get("date", ""),
+        "at": now_iso(),
+        "reason": reason,
+    }
+    if google.get("maybe"):
+        record["maybe"] = True
+    return record
+
+
+def _meal_needs_google(state: dict[str, Any]) -> bool:
+    return bool(state["googleLeft"]) or any(
+        (e.get("google") or {}).get("eventId") == "left-over" for e in state["registered"].values()
+    )
+
+
+# 구글에 남은 일정의 안내·기록은 행사 30일 뒤에 접는다 (2026-12-23 사용자: "응, 30일 뒤에 저절로 없애줘").
+# 앱 안의 googleLeft 만 없앤다. 신청 기록·내 일정·구글의 지난 일정은 그대로 둔다.
+# 구글을 영영 다시 연결하지 않는 사람이 '남아 있어요' 줄을 계속 보지 않게 하려는 것이라, 구글 연결과 상관없이 돈다.
+MEAL_LEFT_KEEP_DAYS = 30
+
+
+def _meal_today() -> date:
+    return date.today()
+
+
+def _meal_left_day(entry: dict[str, Any]) -> date | None:
+    """셀 날짜: 행사 날짜, 없거나 깨졌으면 못 지운 때(at). 둘 다 없으면 None(그대로 둔다)."""
+    for raw in (entry.get("date"), entry.get("at")):
+        try:
+            return date.fromisoformat(str(raw or "")[:10])
+        except ValueError:
+            continue
+    return None
+
+
+def _meal_left_expired(entry: dict[str, Any], today: date) -> bool:
+    day = _meal_left_day(entry)
+    return day is not None and (today - day).days >= MEAL_LEFT_KEEP_DAYS
+
+
+def _meal_expire_left(workspace: UserWorkspace) -> int:
+    """30일 지난 못 지운 기록을 없앤다. 없앨 것이 있을 때만 파일을 쓴다(화면이 목록을 읽을 때마다 쓰지 않게)."""
+    today = _meal_today()
+    if not any(_meal_left_expired(e, today) for e in read_meal_state(workspace)["googleLeft"].values()):
+        return 0
+    gone: list[str] = []
+
+    def change(st: dict[str, Any]) -> bool:
+        for key in [k for k, e in st["googleLeft"].items() if _meal_left_expired(e, today)]:
+            st["googleLeft"].pop(key)
+            gone.append(key)
+        return bool(gone)
+
+    _meal_update_state(workspace, change)
+    return len(gone)
+
+
+_meal_retry_guard = threading.Lock()
+_meal_retry_thread: threading.Thread | None = None
+
+
+def retry_meal_google_deletes(workspace: UserWorkspace) -> dict[str, Any]:
+    """못 지운 신청 일정을 다시 지우고, 남은 일정을 이어받은 신청(left-over)은 진짜 일정 id 로 맞춘다.
+
+    - 구글이 준비되지 않았으면 묻지 않는다(체험 중에도 _google_calendar_ready 가 False 라 바깥 요청 0건).
+    - 연결·시간 초과·토큰 오류가 한 번 나면 그 차례는 거기서 멈춘다.
+    - 지운 것·맞춘 것이 있을 때만 파일을 쓴다. 예전엔 실패할 때마다 시각을 적어 써서, 새 메일이 없어도 dataStamp 가
+      바뀌어 화면이 전부 다시 받았다(1.12.69 '바뀐 것이 있을 때만 받기' 가 무력해짐, 검토 3번).
+    - 구글을 잠금 밖에서 부르므로 그사이 같은 행사를 누를 수 있다(검토 9번). 쓸 때 그사이 바뀐 것을 보고 바로잡고,
+      바로잡을 것이 생기면 한 차례 더 돈다(최대 3차례). 단추는 막지 않는다.
+    """
+    if not _meal_retry_guard.acquire(blocking=False):
+        return {"removed": 0, "fixed": 0, "busy": True}
+    try:
+        total = {"removed": 0, "fixed": 0, "left": 0, "stopped": ""}
+        for _ in range(3):
+            out = _meal_retry_pass(workspace)
+            total["removed"] += out["removed"]
+            total["fixed"] += out["fixed"]
+            total["left"], total["stopped"] = out["left"], out["stopped"]
+            if not out["again"]:
+                break
+        return total
+    finally:
+        _meal_retry_guard.release()
+
+
+def _meal_retry_pass(workspace: UserWorkspace) -> dict[str, Any]:
+    _meal_expire_left(workspace)  # 30일 지난 것은 구글에 묻지 않고 접는다
+    state = read_meal_state(workspace)
+    pending = state["googleLeft"]
+    waiting = {k: e for k, e in state["registered"].items() if (e.get("google") or {}).get("eventId") == "left-over"}
+    if not (pending or waiting) or not _google_calendar_ready(workspace):
+        return {"removed": 0, "fixed": 0, "left": len(pending), "stopped": "", "again": False}
+    cal_name = read_config(workspace).get("GCAL_CALENDAR_NAME", "DGIST 메일 일정")
+    done: list[tuple[str, Any, str, str]] = []  # (기록 열쇠, 적힌 시각, 일정 열쇠, 지운 캘린더 id)
+    stopped = ""
+    for key, info in pending.items():
+        event_key = str(info.get("eventKey") or key)
+        ok, reason, calendar_id = _meal_google_delete(workspace, event_key, info, cal_name)
+        if ok:
+            done.append((key, info.get("at"), event_key, calendar_id))
+        elif reason in _MEAL_STOP_REASONS:
+            stopped = reason
+            break
+
+    fixed: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}  # 신청 열쇠 → (새 구글 값, 맞추기 전 값)
+    if waiting and not stopped:
+        import calendar_sync
+
+        items = _meal_items(workspace)
+        for key, entry in waiting.items():
+            ids = {str(i) for i in entry.get("mailIds") or []}
+            item = next((it for it in items if it.get("id") == key or ids & {str(i) for i in it.get("mailIds") or []}), None)
+            if item is None:
+                continue  # 행사가 목록에서 빠졌다. 풀 때 남은 일정을 지운다
+            google = entry.get("google") or {}
+            event_key = str(google.get("eventKey") or key)
+            calendar = str(google.get("calendar") or cal_name)
+            try:
+                res = calendar_sync.upsert_meal_event(dict(item, id=event_key), [], calendar, str(workspace.token_path))
+            except Exception as exc:
+                if _meal_google_reason(exc) in _MEAL_STOP_REASONS:
+                    stopped = _meal_google_reason(exc)
+                    break
+                continue
+            if res.get("ok"):
+                saved = calendar_sync._load_saved_calendars(str(workspace.token_path))
+                fixed[key] = (
+                    {"calendar": res.get("calendar", calendar), "calendarId": saved.get(calendar, ""),
+                     "eventId": res.get("eventId", ""), "eventKey": event_key},
+                    google,
+                )
+
+    again = False
+    if done or fixed:
+        def change(st: dict[str, Any]) -> bool:
+            nonlocal again
+            hit = False
+            left, registered = st["googleLeft"], st["registered"]
+            for key, at, event_key, calendar_id in done:
+                # 그사이 같은 행사를 다시 풀어 새로 적힌 기록이면 두고 본다
+                if key in left and left[key].get("at") == at:
+                    left.pop(key)
+                    hit = True
+                # 지우는 사이 같은 행사를 다시 신청해 같은 캘린더·같은 열쇠로 넣었으면, 방금 지운 것이 그 일정일 수 있다.
+                # 예전엔 '넣었어요' 인데 구글에는 0개였다(검토 9번 R1). 다시 맞출 것으로 돌려 다음 차례에 넣는다
+                for reg_key, entry in registered.items():
+                    g = entry.get("google") or {}
+                    if (
+                        calendar_id and g.get("eventId") and g.get("eventId") != "left-over"
+                        and str(g.get("eventKey") or reg_key) == event_key
+                        and str(g.get("calendarId") or calendar_id) == calendar_id
+                    ):
+                        g["eventId"] = "left-over"
+                        again = hit = True
+            for key, (google, before) in fixed.items():
+                entry = registered.get(key)
+                g = (entry or {}).get("google") or {}
+                if entry and g.get("eventId") == "left-over" and str(g.get("eventKey") or key) == google["eventKey"]:
+                    entry["google"] = google
+                    hit = True
+                    # 이어받은 일정이 다른 캘린더(다른 계정)에 있었다면 그쪽은 이제 겹친 것이라 지울 것으로 남긴다 (검토 10번 5b)
+                    old_cal = str(before.get("calendarId") or "")
+                    if old_cal and old_cal != google["calendarId"]:
+                        _meal_left_put(left, key, _meal_left_record(before, entry, google["eventKey"], "otherAccount", cal_name))
+                    continue
+                same = any(
+                    str((e.get("google") or {}).get("eventKey") or k) == google["eventKey"]
+                    and str((e.get("google") or {}).get("calendarId") or google["calendarId"]) == google["calendarId"]
+                    for k, e in registered.items()
+                )
+                if not same:
+                    # 맞추는 사이 신청을 풀었다. 방금 넣은 일정은 기록 없이 남으니 지울 것으로 적는다 (검토 9번 R2)
+                    _meal_left_put(left, key, _meal_left_record(google, waiting[key], google["eventKey"], "error", cal_name))
+                    again = hit = True
+            return hit
+
+        _meal_update_state(workspace, change)
+    if not stopped and not again:
+        # 이 차례를 도는 사이 새로 생긴 일(다른 단추·다른 프로세스)이 있으면 한 번 더
+        now = read_meal_state(workspace)
+        news = set(now["googleLeft"]) - set(pending)
+        news |= {k for k, e in now["registered"].items() if (e.get("google") or {}).get("eventId") == "left-over"} - set(waiting)
+        again = bool(news)
+    removed = len(done)
+    return {"removed": removed, "fixed": len(fixed), "left": len(pending) - removed, "stopped": stopped, "again": again}
+
+
+def start_meal_google_retry(workspace: UserWorkspace, log_key: str | None = None) -> None:
+    """retry_meal_google_deletes 를 뒤에서 한 번. 신청 단추와 메일 작업 마무리가 구글을 기다리지 않게 (검토 2번).
+    할 일이 없으면 스레드도 만들지 않는다."""
+    global _meal_retry_thread
+    try:
+        if not _meal_needs_google(read_meal_state(workspace)):
+            return
+    except Exception:
+        return
+    if _meal_retry_thread is not None and _meal_retry_thread.is_alive():
+        return
+    key = log_key or workspace.user_id
+
+    def run() -> None:
+        try:
+            # 다른 다시 지우기가 돌고 있으면(바로 그 차례가 저장한 뒤 단추가 저장한 경우, 검토 13번) 끝나길 기다렸다 다시 본다.
+            # 뒤에서 도는 스레드라 기다려도 단추는 막히지 않는다
+            for _ in range(60):
+                out = retry_meal_google_deletes(workspace)
+                if not out.get("busy"):
+                    break
+                time.sleep(0.5)
+            if out.get("removed"):
+                append_log(key, f"[캘린더] 신청을 푼 밥 행사 {out['removed']}개를 구글 캘린더에서 뺐습니다.")
+        except Exception as exc:
+            append_log(key, f"[캘린더] 신청을 푼 밥 행사를 구글에서 다시 빼지 못했습니다: {exc}")
+
+    _meal_retry_thread = threading.Thread(target=run, name="meal-google-retry", daemon=True)
+    _meal_retry_thread.start()
 
 
 def _meal_registered_key(item: dict[str, Any], registered: dict[str, Any]) -> str:
@@ -2198,26 +2767,29 @@ def _meal_items(workspace: UserWorkspace) -> list[dict[str, Any]]:
         _file_stamp(_school_events_path(workspace)),
         date.today().isoformat(),
     )
-    if _meal_items_cache.get("key") == stamp:
+    retry_at = _meal_items_cache.get("retryAt")  # 기록을 못 썼으면 1분 뒤에 다시 쓴다
+    if _meal_items_cache.get("key") == stamp and not (retry_at and time.monotonic() >= retry_at):
         return _meal_items_cache["items"]
     today = date.today()
-    stored_raw = read_json(found_path, {})
-    stored = stored_raw.get("records") if isinstance(stored_raw, dict) else None
-    stored = [r for r in stored or [] if isinstance(r, dict) and meal_events.record_alive(r, today)]
     scan_raw = read_json(scan_path, {})
     scanned = scan_raw.get("records") if isinstance(scan_raw, dict) else None
     scanned = [r for r in scanned or [] if isinstance(r, dict) and meal_events.record_alive(r, today)]
     alive_now = [r for r in current if meal_events.record_alive(r, today)]
-    keep = meal_events.merge_records(alive_now, stored)
-    if keep != (stored_raw.get("records") if isinstance(stored_raw, dict) else None):
-        # _meal_state_lock 과 따로: set_meal_registered 가 그 잠금 안에서 get_meal_events 를 부른다
-        with _meal_found_lock:
-            try:
-                workspace.root.mkdir(parents=True, exist_ok=True)
-                body = {"updatedAt": datetime.now().isoformat(timespec="seconds"), "records": keep}
-                atomic_write_text(found_path, json.dumps(body, ensure_ascii=False, indent=1), encoding="utf-8")
-            except OSError as exc:
-                print(f"[메일] 밥 행사 기록을 저장하지 못했습니다: {exc}")
+    stored: list[dict[str, Any]] = []
+    readable, saved = False, True
+    with _meal_found_lock:  # 읽기부터 쓰기까지 한 줄로
+        try:
+            stored_raw = load_user_data(found_path, {})
+            readable = True
+            stored = stored_raw.get("records") if isinstance(stored_raw.get("records"), list) else []
+            stored = [r for r in stored if isinstance(r, dict) and meal_events.record_alive(r, today)]
+            keep = meal_events.merge_records(alive_now, stored)
+            if keep != stored_raw.get("records"):
+                save_user_data(found_path, {"updatedAt": datetime.now().isoformat(timespec="seconds"), "records": keep})
+        except ValueError as exc:
+            # 잠깐 못 열었으면 덮지 않는다 — 예전엔 빈 기록으로 보고 덮어, 메일이 밀려난 행사가 사라졌다
+            saved = False
+            print(f"[메일] 밥 행사 기록을 저장하지 못했습니다: {exc}")
     records = meal_events.merge_records(alive_now, stored, scanned)
     try:
         items = meal_events.collect(records, _same_event, _event_tokens, read_school_events(workspace), today=today)
@@ -2229,13 +2801,18 @@ def _meal_items(workspace: UserWorkspace) -> list[dict[str, Any]]:
         # 메일이 앱에 남아 있을 때만 '메일 보기' 를 보인다 (밀려난 메일·다시 훑어 찾은 메일은 열 수 없다)
         item["mailKept"] = item.get("mailId") in kept_ids
     stamp = stamp[:1] + (_file_stamp(found_path),) + stamp[2:]  # 방금 쓴 기록 파일의 새 도장
-    _meal_items_cache.update(key=stamp, items=items)
+    if readable:  # 못 읽은 채 만든 목록은 기억하지 않는다. 다음 요청이 다시 읽는다
+        _meal_items_cache.update(key=stamp, items=items, retryAt=None if saved else time.monotonic() + 60)
     return items
 
 
 def get_meal_events(workspace: UserWorkspace) -> dict[str, Any]:
     import meal_events
 
+    try:
+        _meal_expire_left(workspace)
+    except ValueError:
+        pass  # 못 썼으면 다음에 접는다. 목록은 그대로 보인다
     items = [dict(it) for it in _meal_items(workspace)]
     registered = read_meal_state(workspace)["registered"]
     now = datetime.now()
@@ -2244,93 +2821,218 @@ def get_meal_events(workspace: UserWorkspace) -> dict[str, Any]:
         item["registered"] = bool(key)
         if key:
             item["id"] = key
-            item["google"] = bool((registered[key].get("google") or {}).get("eventId"))
+            google_id = (registered[key].get("google") or {}).get("eventId")
+            # 이어받기만 한 것(left-over)은 아직 구글에 넣었다고 할 수 없다 (검토 11번)
+            item["google"] = bool(google_id) and google_id != "left-over"
         item["signupClosed"] = meal_events.deadline_passed(item, now)
-    return {"ok": True, "items": items, "googleReady": _google_calendar_ready(workspace)}
+    left = [
+        {"id": k, "title": v.get("title", ""), "date": v.get("date", ""), "at": v.get("at", ""),
+         "reason": v.get("reason") or "error"}
+        for k, v in read_meal_state(workspace)["googleLeft"].items()
+    ]
+    return {"ok": True, "items": items, "googleReady": _google_calendar_ready(workspace), "googleLeft": left}
+
+
+_meal_busy: set[str] = set()
+_meal_busy_lock = threading.Lock()
 
 
 def set_meal_registered(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
-    """'신청했어요' 를 누르면 내 일정(앱 캘린더)과, 구글이 연결돼 있으면 구글 캘린더에도 넣는다. 끄면 둘 다 뺀다."""
+    """'신청했어요' 를 누르면 내 일정(앱 캘린더)과, 구글이 연결돼 있으면 구글 캘린더에도 넣는다. 끄면 둘 다 뺀다.
+    구글은 잠금 밖에서 부르고, 못 지운 일정 다시 지우기는 뒤에서 돈다(start_meal_google_retry)."""
     item_id = str(payload.get("id", "")).strip()
     turn_on = payload.get("on") is not False
     items = get_meal_events(workspace)["items"]
     item = next((it for it in items if it.get("id") == item_id), None)
-    with _meal_state_lock:
-        state = read_meal_state(workspace)
-        registered = state["registered"]
-        entry = registered.get(item_id)
-        if turn_on and item is None:
-            raise ValueError("그 행사를 찾지 못했어요. 메일을 새로 받아 다시 눌러 주세요.")
-        if turn_on and entry:
-            return {"ok": True, "already": True, **get_meal_events(workspace)}
+    with _meal_busy_lock:
+        if item_id in _meal_busy:
+            raise ValueError("앞에서 누른 것을 아직 처리하고 있어요. 잠시 뒤에 다시 눌러 주세요.")
+        _meal_busy.add(item_id)
+    try:
+        result = _meal_turn_on(workspace, item_id, item) if turn_on else _meal_turn_off(workspace, item_id, item)
+    finally:
+        with _meal_busy_lock:
+            _meal_busy.discard(item_id)
+    start_meal_google_retry(workspace)
+    return result
 
-        config = read_config(workspace)
-        cal_name = config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정")
-        google: dict[str, Any] = {}
-        google_message = ""
-        if turn_on:
-            note = [f"식사: {item.get('menu') or '식사 제공'}" + (f" ({item['condition']})" if item.get("condition") else "")]
-            if (item.get("signup") or {}).get("url"):
-                note.append(f"신청: {item['signup']['url']}")
-            elif (item.get("signup") or {}).get("board"):
-                note.append(f"공지 글: {item['signup']['board']}")
-            note.append(f"{'주간 소식' if item.get('source') == 'digest' else '메일'}: {item.get('subject', '')}")
-            saved = save_my_event(
-                workspace,
-                {
-                    "title": "🍱 " + str(item.get("title") or "식사 제공 행사"),
-                    "date": item.get("date", ""),
-                    "time": item.get("time", ""),
-                    "endTime": item.get("endTime", ""),
-                    "endDate": item.get("endDate", "") if item.get("endDate", "") > item.get("date", "") else "",
-                    "location": item.get("place", ""),
-                    "note": "\n".join(note),
-                    "mealKey": item_id,
-                },
-            )
-            if _google_calendar_ready(workspace):
-                try:
-                    import calendar_sync
 
-                    group = set(item.get("mailIds") or [])
-                    mails = [m for m in get_emails(workspace).get("emails", []) if str(m.get("id")) in group]
-                    res = calendar_sync.upsert_meal_event(item, mails, cal_name, str(workspace.token_path))
-                    if res.get("ok"):
-                        google = {"calendar": res.get("calendar", cal_name), "eventId": res.get("eventId", "")}
-                    else:
-                        google_message = str(res.get("message") or "")
-                except Exception as exc:
-                    # 구글이 안 돼도 앱 캘린더에는 들어갔으니 신청 표시는 남긴다. 화면이 이 글을 알려 준다
-                    google_message = str(exc)[:200]
-            registered[item_id] = {
-                "mailIds": list(item.get("mailIds") or []),
-                "title": item.get("title", ""),
-                "date": item.get("date", ""),
-                "at": now_iso(),
-                "myEventId": saved["event"]["id"],
-                "google": google,
-            }
-        else:
-            if entry is None and item is not None:
-                key = _meal_registered_key(item, registered)
-                entry = registered.get(key) if key else None
-                item_id = key or item_id
-            if entry is None:
-                return {"ok": True, **get_meal_events(workspace)}
-            if entry.get("myEventId"):
-                delete_my_event(workspace, str(entry["myEventId"]))
-            if (entry.get("google") or {}).get("eventId") and _google_calendar_ready(workspace):
-                try:
-                    import calendar_sync
+def _meal_turn_on(workspace: UserWorkspace, item_id: str, item: dict[str, Any] | None) -> dict[str, Any]:
+    if item is None:
+        raise ValueError("그 행사를 찾지 못했어요. 메일을 새로 받아 다시 눌러 주세요.")
+    state = _meal_state_now(workspace)
+    if item_id in state["registered"]:
+        return {"ok": True, "already": True, **get_meal_events(workspace)}
+    # 못 지운 채 남은 일정을 다시 신청하면, 남은 그 일정이 곧 원하는 일정이다. 행사 id 가 바뀌었어도 메일 id 로 잇는다(검토 7번)
+    config = read_config(workspace)
+    cal_name = config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정")
+    ready = _google_calendar_ready(workspace)
+    current_cal = ""
+    if ready:
+        import calendar_sync
 
-                    calendar_sync.delete_meal_event(item_id, entry["google"].get("calendar") or cal_name, str(workspace.token_path))
-                except Exception as exc:
-                    google_message = str(exc)
-            registered.pop(item_id, None)
-        workspace.root.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(_meal_state_path(workspace), json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    result = get_meal_events(workspace)
-    return {"ok": True, "on": turn_on, "google": bool(google), "googleMessage": google_message, **result}
+        current_cal = calendar_sync._load_saved_calendars(str(workspace.token_path)).get(cal_name, "")
+    left_key = _meal_left_match(state["googleLeft"], item_id, item.get("mailIds"), current_cal)
+    leftover = state["googleLeft"].get(left_key) if left_key else None
+    event_key = str((leftover or {}).get("eventKey") or left_key.split("#", 1)[0]) if leftover else item_id
+    note = [f"식사: {item.get('menu') or '식사 제공'}" + (f" ({item['condition']})" if item.get("condition") else "")]
+    if (item.get("signup") or {}).get("url"):
+        note.append(f"신청: {item['signup']['url']}")
+    elif (item.get("signup") or {}).get("board"):
+        note.append(f"공지 글: {item['signup']['board']}")
+    note.append(f"{'주간 소식' if item.get('source') == 'digest' else '메일'}: {item.get('subject', '')}")
+    old_event = _meal_my_event_id(workspace, item_id)
+    saved = {"event": {"id": old_event}} if old_event else save_my_event(
+        workspace,
+        {
+            "title": "🍱 " + str(item.get("title") or "식사 제공 행사"),
+            "date": item.get("date", ""),
+            "time": item.get("time", ""),
+            "endTime": item.get("endTime", ""),
+            "endDate": item.get("endDate", "") if item.get("endDate", "") > item.get("date", "") else "",
+            "location": item.get("place", ""),
+            "note": "\n".join(note),
+            "mealKey": item_id,
+        },
+    )
+    google: dict[str, Any] = {}
+    google_message = ""
+    reason = ""
+    consumed = False  # 남은 일정을 이 신청이 이어받았나
+    created = False  # 구글에 이번에 새로 만들었나
+    maybe = False  # 넣기를 보냈는데 답을 못 받았다(넣혔을 수도 있다)
+    calendar = str((leftover or {}).get("calendar") or cal_name)
+    if ready:
+        try:
+            import calendar_sync
+
+            group = {str(i) for i in item.get("mailIds") or []}
+            mails = [m for m in get_emails(workspace).get("emails", []) if str(m.get("id")) in group]
+            res = calendar_sync.upsert_meal_event(dict(item, id=event_key), mails, calendar, str(workspace.token_path))
+            if res.get("ok"):
+                ids = calendar_sync._load_saved_calendars(str(workspace.token_path))
+                google = {"calendar": res.get("calendar", calendar), "calendarId": ids.get(calendar, ""),
+                          "eventId": res.get("eventId", ""), "eventKey": event_key}
+                created = bool(res.get("created"))
+            else:
+                google_message = str(res.get("message") or "")
+                reason = "error"
+        except Exception as exc:
+            # 구글이 안 돼도 앱 캘린더에는 들어갔으니 신청 표시는 남긴다. 화면이 이 글을 알려 준다
+            reason = _meal_google_reason(exc)
+            google_message = calendar_sync.GOOGLE_APP_BROKEN if reason == "appBroken" else str(exc)[:200]
+            status = getattr(getattr(exc, "resp", None), "status", None)
+            # 시간 초과·끊김·구글 서버 오류는 넣기가 이미 구글에 닿았을 수 있다. 예전엔 google={} 로 적어, 실제로 넣힌 일정을
+            # 풀 때 구글에 묻지도 않고 '뺐어요' 했다(검토 12번). 토큰·권한 오류는 보내지도 못한 것이라 표시하지 않는다
+            maybe = reason == "offline" or (status is not None and int(status) >= 500)
+    elif leftover:
+        reason = "notConnected"
+    if not google and maybe:
+        # 넣혔을지 모르는 일정. 이어받기와 같이 다루어, 구글이 되면 retry 가 같은 열쇠로 맞추고(있으면 고쳐 씀) 풀면 지운다
+        google = {"calendar": calendar, "calendarId": current_cal, "eventId": "left-over", "eventKey": event_key,
+                  "maybe": True}
+    elif not google and leftover:
+        # 구글에 새로 넣지 못했지만 예전 일정이 남아 있다. 이어받아 두고, 구글이 준비되면 retry 가 진짜 id 로 맞춘다.
+        # 화면에는 '넣었다' 고 하지 않는다(검토 6번: 예전엔 오류 글을 지워 '구글 캘린더에도 넣었어요' 가 떴다)
+        google = {"calendar": leftover.get("calendar") or cal_name, "calendarId": leftover.get("calendarId", ""),
+                  "eventId": "left-over", "eventKey": event_key}
+    if leftover and google:
+        # 남은 일정이 이 신청의 캘린더에 있으면 이어받는다(upsert 가 그것을 고쳐 썼거나, retry 가 고쳐 쓴다).
+        # 다른 계정의 캘린더에 있으면 그것은 따로 지울 것으로 둔다 (검토 10번)
+        left_cal = str(leftover.get("calendarId") or "")
+        consumed = not left_cal or left_cal == str(google.get("calendarId") or "")
+    entry = {
+        "mailIds": list(item.get("mailIds") or []),
+        "title": item.get("title", ""),
+        "date": item.get("date", ""),
+        "at": now_iso(),
+        "myEventId": saved["event"]["id"],
+        "google": google,
+    }
+
+    def change(st: dict[str, Any]) -> bool:
+        if consumed:
+            now_left = st["googleLeft"].get(left_key)
+            if google.get("eventId") != "left-over" and (now_left is None or now_left.get("at") != leftover.get("at")):
+                # 넣는 사이 다시 지우기가 그 기록을 지우고 먼저 저장했다. 방금 고쳐 쓴 일정이 지워졌을 수 있으니
+                # 다시 맞출 것으로 적는다(뒤이은 다시 지우기가 같은 열쇠로 넣는다). 예전엔 '넣었어요' 인데 구글 0개였다(검토 13번 O1)
+                entry["google"] = dict(google, eventId="left-over")
+            st["googleLeft"].pop(left_key, None)
+        st["registered"][item_id] = entry
+        return True
+
+    try:
+        _meal_update_state(workspace, change)
+    except ValueError:
+        # 기록을 못 썼으면 방금 넣은 것을 뺀다. 예전엔 구글·내 일정에 들어간 채 '신청 안 됨' 으로 보였다. 여기서 못 빼도
+        # 다시 신청하면 같은 일정을 이어 쓴다(내 일정은 mealKey, 구글은 eventKey)
+        if not old_event:
+            try:
+                delete_my_event(workspace, str(saved["event"]["id"]))
+            except ValueError:
+                pass
+        # 구글 일정은 이번에 새로 만들었거나 임자가 없는 것(내 일정에도 남은 기록에도 없음)만 뺀다.
+        # 기록이 깨지기 전에 신청해 둔 일정은 둔다
+        if created or (google.get("eventId") and not old_event and not consumed):
+            _meal_google_delete(workspace, event_key, google, cal_name)
+        raise
+    return {
+        "ok": True,
+        "on": True,
+        "google": bool(google.get("eventId")) and google.get("eventId") != "left-over",
+        "googleMessage": google_message,
+        "googleReason": reason,
+        **get_meal_events(workspace),
+    }
+
+
+def _meal_turn_off(workspace: UserWorkspace, item_id: str, item: dict[str, Any] | None) -> dict[str, Any]:
+    state = _meal_state_now(workspace)
+    registered = state["registered"]
+    key = item_id if item_id in registered else (_meal_registered_key(item, registered) if item else "")
+    if not key:
+        # 이미 푼 행사(구글이 느린 사이 단추가 다시 눌림). 구글에 남아 있으면 그대로 알린다(검토 8번)
+        left_key = _meal_left_match(state["googleLeft"], item_id, (item or {}).get("mailIds"))
+        if left_key:
+            reason = str(state["googleLeft"][left_key].get("reason") or "error")
+            return {"ok": True, "on": False, "googleKept": True, "googleReason": reason, **get_meal_events(workspace)}
+        return {"ok": True, "on": False, **get_meal_events(workspace)}
+    entry = registered[key]
+    if entry.get("myEventId"):
+        delete_my_event(workspace, str(entry["myEventId"]))
+    google = entry.get("google") or {}
+    reason = ""
+    record: dict[str, Any] | None = None
+    cal_name = read_config(workspace).get("GCAL_CALENDAR_NAME", "DGIST 메일 일정")
+    if google.get("eventId"):
+        event_key = str(google.get("eventKey") or key)
+        ok, reason, _cal = _meal_google_delete(workspace, event_key, google, cal_name)
+        if not ok:
+            # 앱의 표시는 풀되 구글에 남은 일정은 기억해 두고 다음에 다시 지운다 (retry_meal_google_deletes)
+            record = _meal_left_record(google, entry, event_key, reason, cal_name)
+
+    def change(st: dict[str, Any]) -> bool:
+        now_entry = st["registered"].pop(key, None)
+        now_google = (now_entry or {}).get("google") or {}
+        put = record
+        if now_google.get("eventId") and now_google != google:
+            # 지우는 사이 다시 지우기가 이 신청을 새 일정 id 로 맞추고 먼저 저장했다. 방금 지운 것은 옛 것이라 새 일정이
+            # 기록 없이 남을 수 있으니 지울 것으로 적는다. 이미 없으면 다시 지우기가 성공으로 끝낸다(검토 13번 O2)
+            put = _meal_left_record(now_google, now_entry, str(now_google.get("eventKey") or key), reason or "error", cal_name)
+        if put:
+            _meal_left_put(st["googleLeft"], key, put)
+        return True
+
+    _meal_update_state(workspace, change)
+    return {
+        "ok": True,
+        "on": False,
+        "google": False,
+        # 끌 때 구글에서 못 지웠으면 참. 화면이 까닭 종류(googleReason)에 맞춰 '구글 캘린더에는 남아 있어요' 를 알린다
+        "googleKept": bool(record),
+        "googleReason": reason if record else "",
+        **get_meal_events(workspace),
+    }
 
 
 # ===== emails.json 읽기 전용 사본 =====
@@ -3024,9 +3726,35 @@ def dpapi_unprotect(text: str) -> str:
         return ""
 
 
+def _export_check(path: Path, kind: type, broken_text: str) -> None:
+    """백업에 담을 자료 파일을 읽을 수 있는지. 못 읽은 빈 값을 담으면 그 백업을 불러올 때 멀쩡한 자료가 지워진다(3차 확인)."""
+    try:
+        data = json.loads(_read_text_retry(path))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(EXPORT_OPEN_FAIL) from exc
+    except ValueError as exc:
+        raise ValueError(broken_text) from exc
+    if not isinstance(data, kind):
+        raise ValueError(broken_text)
+
+
 def export_settings(workspace: UserWorkspace, include_secrets: bool = False) -> dict[str, Any]:
-    """설정·과목 선택·내 일정을 한 덩어리로 내보낸다."""
-    config = dict(read_config(workspace))
+    """설정·과목 선택·내 일정을 한 덩어리로 내보낸다. 설정 파일을 못 열거나 깨졌으면 거절한다 — 예전엔 config 가 빈 백업을
+    200 으로 줘서 '설정을 내보냈습니다.' 가 떴다(2차 확인 6). 그 백업을 믿고 다시 깔면 계정·설정을 잃는다."""
+    try:
+        _raw, broken = _read_config_file(workspace.config_path)
+    except OSError as exc:
+        raise ValueError(EXPORT_OPEN_FAIL) from exc
+    if broken:
+        raise ValueError(EXPORT_BROKEN)
+    try:
+        config = dict(read_config(workspace, strict=True))
+    except ValueError as exc:  # 방금 읽혔는데 그새 못 엶
+        raise ValueError(EXPORT_OPEN_FAIL) from exc
+    _export_check(workspace.my_events_path, list, EXPORT_EVENTS_BROKEN)
+    _export_check(workspace.upload_selection_path, dict, EXPORT_SELECTION_BROKEN)
     if include_secrets:
         # 다른 PC에서도 열 수 있도록 평문으로 되돌려 담는다
         for key in SECRET_KEYS:
@@ -3057,15 +3785,16 @@ def import_settings(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[s
     restored = []
     incoming = data.get("config")
     if isinstance(incoming, dict):
-        current = dict(read_config(workspace))
-        for key, value in incoming.items():
-            # 비밀 항목은 값이 있을 때만 덮어쓴다 (빈 값으로 지워지는 사고 방지)
-            if key in SECRET_KEYS:
-                if str(value).strip():
-                    current[key] = str(value)
-            else:
-                current[key] = value
-        save_config_dict(workspace, current)  # 저장 시 자동 암호화
+        with _config_write_lock:  # 지금 설정을 못 읽은 채 백업만 얹어 쓰지 않게(검토 6: 첫 읽기 1번 실패 → 계정 빈 값)
+            current = dict(read_config(workspace, strict=True))
+            for key, value in incoming.items():
+                # 비밀 항목은 값이 있을 때만 덮어쓴다 (빈 값으로 지워지는 사고 방지)
+                if key in SECRET_KEYS:
+                    if str(value).strip():
+                        current[key] = str(value)
+                else:
+                    current[key] = value
+            save_config_dict(workspace, current)  # 저장 시 자동 암호화
         restored.append("설정")
 
     selection = data.get("selection")
@@ -3075,10 +3804,7 @@ def import_settings(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[s
 
     events = data.get("myEvents")
     if isinstance(events, list):
-        workspace.root.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(workspace.my_events_path, 
-            json.dumps(events, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        save_user_data(workspace.my_events_path, events)  # 지금 파일이 깨졌으면 남긴 뒤 덮는다
         restored.append(f"내 일정 {len(events)}건")
 
     if not restored:
@@ -3388,6 +4114,12 @@ def classify_failure(logs: list[Any]) -> dict[str, str]:
     reason = _failure_reason(lines)
     for category, title, hint, patterns in FAILURE_KINDS:
         if any(re.search(p, window) for p in patterns):
+            if category == "drive":
+                from calendar_sync import GOOGLE_APP_BROKEN, google_app_broken
+
+                # 앱의 구글 프로젝트가 지워진 것(2026-12 에 겪음)은 사용자가 다시 연결해도 낫지 않는다
+                if google_app_broken(window) or "앱 쪽 문제" in window:
+                    hint = GOOGLE_APP_BROKEN
             return {"category": category, "title": title, "hint": hint, "reason": reason}
     category, title, hint = FAILURE_UNKNOWN
     return {"category": category, "title": title, "hint": hint, "reason": reason}
@@ -3991,8 +4723,25 @@ def open_assignment_page(workspace: UserWorkspace, payload: dict[str, Any]) -> d
     }
 
 
-def _fill_missing_credits(workspace: UserWorkspace, entries: list[dict[str, Any]]) -> bool:
-    """학점이 비어 있는 칸을 개설강좌 목록에서 찾아 채운다. 채웠으면 True.
+def _credit_todo(entries: list[Any]) -> list[dict[str, Any]]:
+    return [e for e in entries
+            if isinstance(e, dict) and not str(e.get("credit", "")).strip() and not e.get("creditChecked")]
+
+
+def _apply_credits(todo: list[dict[str, Any]], catalog: dict[str, dict[str, Any]]) -> None:
+    for entry in todo:
+        # 목록에 없는 과목이어도 '봤다'고 남겨야 다음부터 건너뛴다
+        entry["creditChecked"] = True
+        course = catalog.get(str(entry.get("title", "")).strip())
+        if not course:
+            continue
+        entry["credit"] = str(course.get("credit", "")).strip()[:8]
+        entry.setdefault("courseNo", str(course.get("courseNo", "")).strip()[:20])
+        entry.setdefault("professor", str(course.get("professor", "")).strip()[:60])
+
+
+def _fill_missing_credits(workspace: UserWorkspace, entries: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """학점이 비어 있는 칸을 개설강좌 목록에서 찾아 채운다. 채웠으면 화면에 줄 목록, 할 일이 없거나 목록을 못 받았으면 None.
 
     학점을 저장하기 전에 넣어 둔 시간표는 학점 칸이 아예 없다.
     다시 담으라고 하는 대신, 과목명으로 맞춰 조용히 메워 준다.
@@ -4000,13 +4749,14 @@ def _fill_missing_credits(workspace: UserWorkspace, entries: list[dict[str, Any]
     한 번 본 칸은 creditChecked 로 표시해 두고 다시 보지 않는다.
     이 표시가 없으면 개설강좌 목록(2천 과목)을 매 요청마다 다시 읽는다.
     시간표는 12초마다 갱신되는 화면이라 그 비용이 그대로 렉이 된다.
+
+    파일에는 잠금 안에서 다시 읽은 목록의 아직 빈 칸에만 넣는다. 예전엔 받은 목록을 통째로 다시 써서, 개설강좌 목록을 학교에서
+    받는 몇 초 사이에 넣은 수업이 사라지고 지운 수업이 되살아났다(2026-12-23 3차 확인 1). 목록 받기(네트워크)는 잠금 밖에서 한다.
+    화면에도 다시 읽은 목록을 준다 — 받기 전에 읽은 목록을 주면 그사이 넣은 수업이 다음 갱신까지 화면에서 빠져 보인다.
     """
-    todo = [
-        e for e in entries
-        if not str(e.get("credit", "")).strip() and not e.get("creditChecked")
-    ]
+    todo = _credit_todo(entries)
     if not todo:
-        return False
+        return None
 
     try:
         catalog: dict[str, dict[str, Any]] = {}
@@ -4017,35 +4767,40 @@ def _fill_missing_credits(workspace: UserWorkspace, entries: list[dict[str, Any]
                 if title and title not in catalog:
                     catalog[title] = course
     except Exception:
-        return False
+        return None
 
-    for entry in todo:
-        # 목록에 없는 과목이어도 '봤다'고 남겨야 다음부터 건너뛴다
-        entry["creditChecked"] = True
-        course = catalog.get(str(entry.get("title", "")).strip())
-        if not course:
-            continue
-        entry["credit"] = str(course.get("credit", "")).strip()[:8]
-        entry.setdefault("courseNo", str(course.get("courseNo", "")).strip()[:20])
-        entry.setdefault("professor", str(course.get("professor", "")).strip()[:60])
-    return True
+    _apply_credits(todo, catalog)
+    path = workspace.timetable_path
+    try:
+        with user_data_lock(path):
+            raw = load_user_data(path, {})
+            current = raw.get("entries")
+            current = [e for e in current if isinstance(e, dict)] if isinstance(current, list) else []
+            fresh = _credit_todo(current)
+            if fresh:  # 그사이 넣은 칸도 같은 목록으로 채운다. 지운 칸은 파일에 없으니 되살아나지 않는다
+                _apply_credits(fresh, catalog)
+                save_user_data(path, raw)
+            return current
+    except (OSError, ValueError):
+        return entries  # 못 써도 화면은 처음 읽은 목록으로 나온다 — 다음 요청이 다시 채운다
 
 
-def get_timetable(workspace: UserWorkspace) -> dict[str, Any]:
-    """주간 시간표. 학기별로 따로 보관해 지난 학기 것도 남는다."""
-    data = read_json(workspace.timetable_path, {})
+def get_timetable(workspace: UserWorkspace, strict: bool = False) -> dict[str, Any]:
+    """주간 시간표. 학기별로 따로 보관해 지난 학기 것도 남는다.
+    strict=True 는 고쳐 쓰려고 읽을 때(user_data_lock 안): 못 열면 빈 시간표 대신 ValueError(load_user_data)."""
+    data = load_user_data(workspace.timetable_path, {}) if strict else read_json(workspace.timetable_path, {})
     if not isinstance(data, dict):
         data = {}
     entries = data.get("entries")
     entries = entries if isinstance(entries, list) else []
     semester = str(data.get("semester", ""))
 
-    # 채운 값을 파일에 남겨야 다음 요청부터 이 일을 안 한다
-    if _fill_missing_credits(workspace, entries):
-        try:
-            _write_timetable(workspace, entries, semester)
-        except OSError:
-            pass  # 못 써도 화면은 그대로 나온다
+    # 채운 값을 파일에 남겨야 다음 요청부터 이 일을 안 한다. 고쳐 쓰려고 읽을 때(strict)는 채우지 않는다 —
+    # 잠금을 쥔 채 개설강좌 목록(네트워크)을 기다리지 않게
+    if not strict:
+        filled = _fill_missing_credits(workspace, entries)
+        if filled is not None:  # 그사이 다 지웠으면 빈 목록 그대로
+            entries = filled
 
     # LMS 과목으로 저절로 채웠으면 화면에 한 번 알린다 (auto_fill_timetable)
     return {"entries": entries, "semester": semester, "lmsAuto": data.get("lmsAuto")}
@@ -4053,16 +4808,17 @@ def get_timetable(workspace: UserWorkspace) -> dict[str, Any]:
 
 def _write_timetable(workspace: UserWorkspace, entries: list[dict[str, Any]], semester: str) -> None:
     """수업 칸만 바꾸고 같은 파일의 다른 값(LMS 로 채운 학기 lmsAutoTerm·알림 lmsAuto)은 그대로 둔다.
-    예전엔 칸을 고칠 때마다 entries·semester 만 써서 그런 값이 사라졌다."""
-    raw = read_json(workspace.timetable_path, {})
-    raw = raw if isinstance(raw, dict) else {}
-    raw.update(entries=entries, semester=semester)
-    workspace.root.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(workspace.timetable_path, json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    예전엔 칸을 고칠 때마다 entries·semester 만 써서 그런 값이 사라졌다. 깨진 파일은 save_user_data 가 남긴 뒤 쓴다."""
+    with user_data_lock(workspace.timetable_path):
+        raw = load_user_data(workspace.timetable_path, {})
+        raw.update(entries=entries, semester=semester)
+        save_user_data(workspace.timetable_path, raw)
 
 
-def save_timetable_entry(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
-    """시간표 칸 추가/수정. day는 0=월 … 5=토."""
+def _timetable_entry(payload: dict[str, Any]) -> dict[str, Any]:
+    """받은 칸을 검사해 저장할 모양으로 만든다(파일은 건드리지 않는다). 잘못됐으면 ValueError."""
+    if not isinstance(payload, dict):
+        raise ValueError("수업 정보가 올바르지 않습니다.")
     title = str(payload.get("title", "")).strip()
     if not title:
         raise ValueError("과목명을 입력해 주세요.")
@@ -4080,10 +4836,8 @@ def save_timetable_entry(workspace: UserWorkspace, payload: dict[str, Any]) -> d
     if start >= end:
         raise ValueError("끝나는 시간이 시작 시간보다 늦어야 합니다.")
 
-    data = get_timetable(workspace)
-    entries = data["entries"]
     entry_id = str(payload.get("id", "")).strip()
-    entry = {
+    return {
         "id": entry_id or f"tt-{secrets.token_hex(5)}",
         "title": title[:60],
         "day": day,
@@ -4098,19 +4852,58 @@ def save_timetable_entry(workspace: UserWorkspace, payload: dict[str, Any]) -> d
         "courseNo": str(payload.get("courseNo", "")).strip()[:20],
         "professor": str(payload.get("professor", "")).strip()[:60],
     }
-    if entry_id:
-        entries = [entry if e.get("id") == entry_id else e for e in entries]
-    else:
-        entries.append(entry)
 
-    _write_timetable(workspace, entries, str(payload.get("semester", data.get("semester", ""))))
+
+def save_timetable_entry(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
+    """시간표 칸 추가/수정. day는 0=월 … 5=토."""
+    entry = _timetable_entry(payload)
+    entry_id = str(payload.get("id", "")).strip()
+    with user_data_lock(workspace.timetable_path):  # 읽기~쓰기 한 줄로(겹친 저장이 서로를 지우지 않게)
+        data = get_timetable(workspace, strict=True)
+        entries = data["entries"]
+        if entry_id:
+            entries = [entry if e.get("id") == entry_id else e for e in entries]
+        else:
+            entries.append(entry)
+
+        _write_timetable(workspace, entries, str(payload.get("semester", data.get("semester", ""))))
     return {"ok": True, "entry": entry, "entries": entries}
 
 
+def save_timetable_bulk(workspace: UserWorkspace, items: Any, replace: bool = False) -> dict[str, Any]:
+    """여러 칸을 한 번에 넣는다(사진에서 읽은 시간표·개설강좌 담기). 모두 먼저 검사하고 파일은 한 번만 쓴다.
+
+    예전엔 replace 면 시간표를 먼저 비우고 칸마다 저장했다. 읽은 칸이 모두 잘못되면 기존 시간표만 지워진 채
+    ok·saved 0 으로 끝났다(2026-12-22 점검 27 재현: 2칸 저장 → 끝이 시작보다 이른 칸 1개로 replace → 200, 남은 0칸).
+    """
+    if not isinstance(items, list) or not items:
+        raise ValueError("추가할 수업이 없습니다.")
+    fresh: list[dict[str, Any]] = []
+    for item in items:
+        try:
+            entry = _timetable_entry(item)
+        except ValueError:
+            continue
+        entry["id"] = f"tt-{secrets.token_hex(5)}"  # 한 번에 넣는 칸은 늘 새 칸이다(받은 id 로 기존 칸이 겹치지 않게)
+        fresh.append(entry)
+    skipped = len(items) - len(fresh)
+    if not fresh:
+        raise ValueError("넣을 수 있는 수업이 없어요. 시간표는 그대로 두었습니다."
+                         if replace else "넣을 수 있는 수업이 없어요.")
+    with user_data_lock(workspace.timetable_path):
+        data = get_timetable(workspace, strict=True)
+        if replace:
+            _write_timetable(workspace, fresh, "")  # 새로 넣는 시간표라 학기 표시는 예전처럼 비운다
+        else:
+            _write_timetable(workspace, data["entries"] + fresh, data["semester"])
+    return {"ok": True, "saved": len(fresh), "skipped": skipped, **get_timetable(workspace)}
+
+
 def delete_timetable_entry(workspace: UserWorkspace, entry_id: str) -> dict[str, Any]:
-    data = get_timetable(workspace)
-    remaining = [e for e in data["entries"] if e.get("id") != entry_id]
-    _write_timetable(workspace, remaining, data["semester"])
+    with user_data_lock(workspace.timetable_path):
+        data = get_timetable(workspace, strict=True)
+        remaining = [e for e in data["entries"] if e.get("id") != entry_id]
+        _write_timetable(workspace, remaining, data["semester"])
     return {"ok": True, "entries": remaining}
 
 
@@ -4197,7 +4990,8 @@ def lms_timetable_plan(workspace: UserWorkspace) -> dict[str, Any]:
     lms = [c for c in get_course_state(workspace)["current"] if course_meta(c.get("name", ""))["term"] == term]
     materials = _lms_material_counts(workspace)
     catalogs: list[list[dict[str, Any]]] = []
-    entries = get_timetable(workspace)["entries"]
+    # 못 열면 빈 시간표로 보지 않고 멈춘다(ValueError) — 빈 값으로 보면 자동 채우기가 '시간표가 비었다' 고 판단한다(3차 확인 2)
+    entries = get_timetable(workspace, strict=True)["entries"]
     rows, unmatched = [], []
     lms_ids: dict[int, dict[str, Any]] = {}
     for item in lms:
@@ -4300,20 +5094,21 @@ def _tt_same_text(a: Any, b: Any) -> bool:
     return _tt_norm(str(a)) == _tt_norm(str(b))
 
 
-def portal_timetable_diff(workspace: UserWorkspace) -> dict[str, Any] | None:
+def portal_timetable_diff(workspace: UserWorkspace, raw: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """지금 시간표가 포털 수강 목록과 다른 곳. 같거나, '그대로 두기' 를 누른 뒤 달라진 것이 없으면 None.
 
     저절로 고치지 않는다: 손으로 고친 시간표일 수 있다(휴강 뒤 바뀐 강의실 등). 화면이 다른 점을 보이고 사용자가 누르면
     apply_portal_timetable 이 맞춘다. 포털에 없는 칸(근로장학·동아리)은 건드리지 않는다 — LMS 에 남은 '안 듣는 과목' 만 뺀다.
     빈 칸(교수·학수번호)을 채우는 것만으로는 알리지 않는다. 맞출 때 함께 채운다.
+    raw: 고쳐 쓰려고 잠금 안에서 읽은 시간표(apply_portal_timetable). 없으면 화면용으로 읽는다(못 읽으면 빈 값).
     """
     import portal_courses
 
     if demo_mode.active() or MULTI_USER_MODE:
         return None
     term = current_term_key()
-    enrolled = enrolled_courses(workspace).get(term, [])
-    raw = _timetable_raw(workspace)
+    enrolled = enrolled_courses(workspace).get(term, [])  # 데이터 폴더의 포털 정보(네트워크 아님)
+    raw = _timetable_raw(workspace) if raw is None else raw
     entries = [e for e in raw.get("entries") or [] if isinstance(e, dict)]
     if not enrolled or not entries:
         return None  # 빈 시간표는 auto_fill_timetable 이 채운다
@@ -4411,16 +5206,19 @@ def portal_diff_view(workspace: UserWorkspace) -> dict[str, Any] | None:
 
 
 def apply_portal_timetable(workspace: UserWorkspace, sign: str, skip: bool = False) -> dict[str, Any]:
-    """'포털대로 맞추기'(또는 '그대로 두기'). 화면에서 본 차이(sig)와 지금이 다르면 고치지 않는다."""
-    diff = portal_timetable_diff(workspace)
-    if not diff or diff["sig"] != sign:
-        raise ValueError("그사이 시간표가 바뀌었어요. 다시 확인해 주세요.")
-    if skip:
-        raw = _timetable_raw(workspace)
-        raw["portalSkip"] = sign
-        atomic_write_text(workspace.timetable_path, json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
-    else:
-        _write_timetable(workspace, diff["entries"], str(_timetable_raw(workspace).get("semester", "")))
+    """'포털대로 맞추기'(또는 '그대로 두기'). 화면에서 본 차이(sig)와 지금이 다르면 고치지 않는다.
+    비교부터 쓰기까지 잠금 하나 — 예전엔 비교와 쓰기가 따로 읽어, 그사이 바뀐 시간표나 잠깐 못 읽은 빈 값을 썼다(3차 확인 2)."""
+    path = workspace.timetable_path
+    with user_data_lock(path):
+        raw = load_user_data(path, {})  # 못 열면 ValueError — 빈 시간표에서 출발하지 않는다
+        diff = portal_timetable_diff(workspace, raw)
+        if not diff or diff["sig"] != sign:
+            raise ValueError("그사이 시간표가 바뀌었어요. 다시 확인해 주세요.")
+        if skip:
+            raw["portalSkip"] = sign
+        else:
+            raw["entries"] = diff["entries"]  # 학기 표시·lmsAuto 등 다른 값은 그대로
+        save_user_data(path, raw)  # 깨진 파일은 남긴 뒤 쓴다(2차 확인 4)
     return {"ok": True, **get_timetable(workspace), "portalDiff": portal_diff_view(workspace)}
 
 
@@ -4449,19 +5247,21 @@ def add_lms_courses(workspace: UserWorkspace, rows: list[dict[str, Any]]) -> lis
     """고른 LMS 과목의 수업 칸을 모두 넣는다. 같은 과목이 같은 요일·시각에 이미 있으면 그 칸은 건너뛴다. 넣은 과목 이름."""
     added = []
     for row in rows:
-        entries = get_timetable(workspace)["entries"]
-        names = _tt_row_names(row)
-        color = _tt_color(entries, names)
         count = 0
-        for slot in row.get("slots") or []:
-            if any(_tt_entry_names(e) & names and _tt_same_slot(e, slot) for e in entries):
-                continue
-            save_timetable_entry(workspace, {
-                "title": row["title"], "day": slot["day"], "start": slot["start"], "end": slot["end"],
-                "room": slot.get("room", ""), "color": color, "credit": row.get("credit", ""),
-                "courseNo": row.get("courseNo", ""), "professor": row.get("professor", ""),
-            })
-            count += 1
+        # 과목마다 '이미 있나' 확인부터 넣기까지 잠금 하나(네트워크 없음). 못 열면 ValueError — 빈 시간표로 보지 않는다
+        with user_data_lock(workspace.timetable_path):
+            entries = get_timetable(workspace, strict=True)["entries"]
+            names = _tt_row_names(row)
+            color = _tt_color(entries, names)
+            for slot in row.get("slots") or []:
+                if any(_tt_entry_names(e) & names and _tt_same_slot(e, slot) for e in entries):
+                    continue
+                save_timetable_entry(workspace, {
+                    "title": row["title"], "day": slot["day"], "start": slot["start"], "end": slot["end"],
+                    "room": slot.get("room", ""), "color": color, "credit": row.get("credit", ""),
+                    "courseNo": row.get("courseNo", ""), "professor": row.get("professor", ""),
+                })
+                count += 1
         if count:
             added.append(row["title"])
     return added
@@ -4478,6 +5278,8 @@ def apply_lms_timetable(workspace: UserWorkspace, course_ids: list[str]) -> dict
 
 
 def _timetable_raw(workspace: UserWorkspace) -> dict[str, Any]:
+    """화면에 보여 주려고 읽을 때만(못 읽으면 빈 값). 고쳐 쓰는 곳은 user_data_lock + load_user_data 를 쓴다(3차 확인 2:
+    잠깐 못 읽은 빈 값으로 덮어 시간표가 사본 없이 비었다 — 자동 채우기에서 0.03초 잡기 30번 중 24·28번)."""
     raw = read_json(workspace.timetable_path, {})
     return raw if isinstance(raw, dict) else {}
 
@@ -4492,9 +5294,11 @@ def auto_fill_timetable(workspace: UserWorkspace) -> dict[str, Any] | None:
     if demo_mode.active() or MULTI_USER_MODE:
         return None
     term = current_term_key()
-    if _timetable_raw(workspace).get("lmsAutoTerm") == term:
+    path = workspace.timetable_path
+    # 못 열면 ValueError 로 멈춘다 — run_process 가 로그에 남기고, 표시를 안 남겼으니 다음 동기화가 다시 본다
+    if load_user_data(path, {}).get("lmsAutoTerm") == term:
         return None
-    plan = lms_timetable_plan(workspace)
+    plan = lms_timetable_plan(workspace)  # 개설강좌 목록(네트워크)을 받을 수 있어 잠금 밖
     if not plan["courses"]:
         return None  # 이번 학기 LMS 과목을 아직 모른다(학기 초·첫 동기화 전) — 다음 동기화 때 다시 본다
     notice = None
@@ -4511,18 +5315,24 @@ def auto_fill_timetable(workspace: UserWorkspace) -> dict[str, Any] | None:
                 "dropped": [] if plan["portal"] else list(dict.fromkeys(
                     row["title"] for row in plan["courses"] if row["state"] == "dropped")),
             }
-    raw = _timetable_raw(workspace)
-    raw["lmsAutoTerm"] = term
-    if notice:
-        raw["lmsAuto"] = notice
-    atomic_write_text(workspace.timetable_path, json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    with user_data_lock(path):
+        raw = load_user_data(path, {})
+        raw["lmsAutoTerm"] = term
+        if notice:
+            raw["lmsAuto"] = notice
+        save_user_data(path, raw)  # 깨진 파일은 남긴 뒤 쓴다(2차 확인 4)
     return notice
 
 
 def dismiss_lms_auto_notice(workspace: UserWorkspace) -> dict[str, Any]:
-    raw = _timetable_raw(workspace)
-    if raw.pop("lmsAuto", None) is not None:
-        atomic_write_text(workspace.timetable_path, json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+    path = workspace.timetable_path
+    try:
+        with user_data_lock(path):
+            raw = load_user_data(path, {})
+            if raw.pop("lmsAuto", None) is not None:
+                save_user_data(path, raw)  # 깨진 파일은 남긴 뒤 쓴다(2차 확인 4)
+    except ValueError as exc:  # 못 열었으면 쓰지 않는다 — 알림은 다음에 다시 나온다
+        return {"ok": False, "message": str(exc)}
     return {"ok": True}
 
 
@@ -4714,18 +5524,240 @@ _app_lock: dict[str, Any] = {"locked": None}  # None = 아직 안 봄. 처음 �
 _app_lock_mutex = threading.Lock()
 
 
+# 잠금 정보의 사본(2026-12-23 검토 1). 네 자리를 정하거나 바꿀 때 해시·소금만 한 벌 더 둔다. 본 파일이 깨졌을 때만 이것으로
+# 네 자리를 확인하고 본 파일을 되살린다 — 저장된 학교 비밀번호가 없는 사람도 깨진 잠금에 갇히지 않게. 끄기·초기화 때 함께 지운다
+# (옛 네 자리가 사본에 남아 다시 통하면 안 된다). 이름이 .json 이 아니라 data_stamp·문제 점검(*.json)·내보내기에 섞이지 않는다.
+APP_LOCK_SPARE = AUTOSAVER_ROOT / "app_lock.spare"
+_LOCK_INTERNAL = ("broken", "unreadable", "fromSpare")  # _lock_read 가 붙이는 표시 — 파일에는 적지 않는다
+
+LOCK_BROKEN_MESSAGE = "잠금 정보를 읽지 못했어요. '잊었어요' 를 눌러 학교 계정 비밀번호로 풀어 주세요."
+LOCK_BROKEN_STUCK = "잠금 정보를 읽지 못했어요. 앱에 저장된 학교 계정 비밀번호도 없어 여기서는 풀 수 없어요."
+LOCK_BROKEN_SETTINGS = "잠금 정보를 읽지 못했어요. 지금 잠근 뒤 '잊었어요' 에서 학교 계정 비밀번호로 풀면 새로 정할 수 있어요."
+LOCK_NEEDS_NEW = "잠금 정보를 읽지 못했어요. 설정 › 앱 잠금의 '바꾸기' 에서 네 자리를 새로 정해 주세요."
+LOCK_NOT_LOCKED = "잠금 정보를 읽지 못해 잠그지 않았어요. 설정 › 앱 잠금의 '바꾸기' 에서 네 자리를 새로 정해 주세요."
+LOCK_UNREADABLE = "잠금 정보를 지금 읽지 못했어요. 잠시 뒤 다시 해 주세요."
+LOCK_SAVE_FAIL = "잠금 정보를 저장하지 못했어요. 잠시 뒤 다시 해 주세요."
+LOCK_REMOVE_FAIL = "잠금 파일을 지우지 못했어요. 잠시 뒤 다시 해 주세요."
+LOCK_RESET_KEPT = "잠금은 풀었지만 잠금 파일을 지우지 못해 켜진 채예요. 설정 › 앱 잠금에서 지금 비밀번호 없이 새로 정하거나 끌 수 있어요."
+LOCK_NO_ACCOUNT = "앱에 저장된 학교 계정 비밀번호가 없어 여기서는 풀 수 없어요."
+LOCK_ACCOUNT_UNREADABLE = "앱에 저장된 학교 계정 비밀번호를 이 컴퓨터에서 풀지 못해 여기서는 잠금을 풀 수 없어요."
+
+
+def _lock_file(path: Path) -> tuple[dict[str, Any] | None, str]:
+    """잠금 파일 하나 → (값, 상태). missing · ok(해시 있음) · broken(내용이 깨짐: 잘림·JSON 아님·UTF-8 아님·해시 없음)
+    · unreadable(몇 번 다시 읽어도 못 엶). 못 엶과 깨짐을 나눈다 — 예전엔 둘을 같이 '깨짐' 으로 봐서, 다른 프로그램이 잠깐
+    잡았던 멀쩡한 파일을 깨짐 표시로 덮었다(2026-12-23 검토 3, '잊었어요' 에 틀린 비밀번호 한 번 → 해시가 사라짐)."""
+    try:
+        text = _read_text_retry(path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "unreadable"
+    except ValueError:  # UTF-8 이 아님
+        return None, "broken"
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, "broken"
+    if isinstance(data, dict) and _lock_on(data):
+        return data, "ok"
+    return (data if isinstance(data, dict) else None), "broken"
+
+
 def _lock_read() -> dict[str, Any]:
-    data = read_json(APP_LOCK_PATH, {})
-    return data if isinstance(data, dict) else {}
+    """app_lock.json. 없으면 {} (잠금 꺼짐). 있는데 못 쓰면 잠긴 것으로 본다 — {"broken"|"unreadable": True, …}.
+
+    예전엔 깨진 파일을 없는 파일처럼 '꺼짐' 으로 봐서 다음 실행부터 비밀번호 없이 열렸다(2026-12-22 점검 30).
+    본 파일을 못 쓰면 사본(APP_LOCK_SPARE)의 해시를 붙여 준다(fromSpare) — 그러면 네 자리로 풀 수 있다.
+    사본도 없으면 해시가 없으니 '잊었어요' 의 학교 계정 비밀번호로만 푼다.
+    """
+    data, state = _lock_file(APP_LOCK_PATH)
+    if state == "missing":
+        return {}
+    if state == "ok":
+        return _lock_mem_merge(data)
+    out: dict[str, Any] = {"unreadable": True} if state == "unreadable" else {"broken": True}
+    if state == "broken" and isinstance(data, dict) and data.get("brokenSince"):
+        # 깨진 원본을 남긴 뒤 횟수만 적어 둔 표시(_lock_save). 횟수·기다릴 시각을 이어 간다
+        out.update({k: data[k] for k in ("brokenSince", "failures", "waitUntil") if k in data})
+    spare, spare_state = _lock_file(APP_LOCK_SPARE)
+    if spare_state == "ok":
+        out = {**spare, **out, "fromSpare": True}
+    return _lock_mem_merge(out)
+
+
+def _lock_mem_merge(data: dict[str, Any]) -> dict[str, Any]:
+    """파일에 못 적은 틀린 횟수(_app_lock['mem'])를 함께 센다(검토 4: 원본을 못 남기면 예전엔 아예 세지 않았다)."""
+    mem = _app_lock.get("mem")
+    if not mem:
+        return data
+    data = dict(data)
+    try:
+        data["failures"] = max(int(data.get("failures") or 0), int(mem.get("failures") or 0))
+        data["waitUntil"] = max(float(data.get("waitUntil") or 0), float(mem.get("waitUntil") or 0))
+    except (TypeError, ValueError):
+        pass
+    return data
 
 
 def _lock_on(data: dict[str, Any]) -> bool:
+    """네 자리를 확인할 해시가 있다(본 파일 또는 사본)."""
     return bool(isinstance(data.get("hash"), str) and isinstance(data.get("salt"), str) and data["hash"])
+
+
+def _lock_broken(data: dict[str, Any]) -> bool:
+    """본 파일을 못 쓴다(깨짐·못 엶). 사본으로 네 자리는 확인할 수 있을 수도 있다(_lock_on)."""
+    return bool(data.get("broken") or data.get("unreadable"))
+
+
+def _lock_enabled(data: dict[str, Any]) -> bool:
+    return _lock_on(data) or _lock_broken(data)
+
+
+def _lock_skip_current(data: dict[str, Any], has_account: bool | None = None) -> bool:
+    """지금 비밀번호 없이 바꾸기·끄기를 받는가(풀린 동안만): 잠금 정보가 깨져 풀 길이 없거나(needsNewPin), 이번 실행에서
+    '잊었어요' 로 학교 계정 비밀번호를 맞혔는데 잠금 파일을 못 지웠을 때(accountOk). 예전엔 뒤의 경우 화면이 '껐어요' 라고 하고
+    안내대로 새로 정하면 '지금 비밀번호가 맞지 않아요' 였다(2026-12-23 2차 확인 2). 잠그면 accountOk 는 지운다(lock_now)."""
+    if _app_lock.get("locked") is not False:
+        return False
+    return bool(_app_lock.get("accountOk")) or _lock_needs_new(data, has_account)
+
+
+def _lock_needs_new(data: dict[str, Any], has_account: bool | None = None) -> bool:
+    """본 파일이 깨졌고 사본도 저장된 학교 비밀번호도 없어 풀 길이 없는데, 지금은 풀려 있다(검토 1).
+    이때 잠그면 주인도 못 연다. 잠그지 않고, 설정의 '바꾸기' 에서 지금 비밀번호 없이 새로 정하게 한다.
+    못 엶(unreadable)은 넣지 않는다 — 잠깐 잡힌 멀쩡한 파일일 수 있어 비밀번호 없이 바꾸게 하면 안 된다."""
+    if not data.get("broken") or _lock_on(data) or _app_lock.get("locked") is not False:
+        return False
+    if has_account is None:
+        has_account = bool(_account_passwords(unseal=False))
+    return not has_account
+
+
+def _lock_broken_reply(data: dict[str, Any], open_it: bool) -> dict[str, Any]:
+    """네 자리를 확인할 수 없을 때의 답. 숫자는 세지 않는다(맞는지 알 수 없으니)."""
+    if data.get("unreadable"):
+        message = LOCK_UNREADABLE
+    elif _lock_needs_new(data):
+        message = LOCK_NEEDS_NEW
+    elif not _account_passwords(unseal=False):
+        message = LOCK_BROKEN_STUCK
+    else:
+        message = LOCK_BROKEN_MESSAGE if open_it else LOCK_BROKEN_SETTINGS
+    return {"ok": False, "broken": True, "message": message, "waitSeconds": _lock_wait(data), "triesLeft": 0}
+
+
+def _lock_keep_broken() -> bool:
+    """깨진 app_lock.json 을 덮거나 지우기 전에 옆에 그대로 남긴다. 못 남기면 False.
+    남긴 사본이 멀쩡한 잠금이면(그새 읽힌다 — 잠깐 못 읽었던 것) 사본을 지우고 False — 덮지 않게."""
+    try:
+        target = _keep_broken_copy(APP_LOCK_PATH)
+    except OSError:
+        return False
+    if _lock_file(target)[1] == "ok":
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _lock_may_overwrite(data: dict[str, Any]) -> bool:
+    """본 파일을 덮거나 지워도 되는지. 못 연 파일은 건드리지 않는다(멀쩡할 수 있다, 검토 3).
+    내용이 깨진 파일은 원본을 옆에 남긴 뒤에만(처음 한 번, brokenSince)."""
+    if data.get("unreadable"):
+        return False
+    if data.get("broken") and not data.get("brokenSince"):
+        if not _lock_keep_broken():
+            return False
+        data["brokenSince"] = now_iso()
+    return True
 
 
 def _lock_write(data: dict[str, Any]) -> None:
     AUTOSAVER_ROOT.mkdir(parents=True, exist_ok=True)
     atomic_write_text(APP_LOCK_PATH, json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _lock_save(data: dict[str, Any]) -> bool:
+    """틀린 횟수·자동 잠금 시간을 본 파일에 적는다. 사본으로 확인한 상태면 본 파일을 되살린다.
+    적을 수 없으면(못 연 파일·원본을 못 남김·쓰기 실패) 횟수만 메모리에 두고 False — 그래도 다섯 번마다 막힌다(검토 4)."""
+    if _lock_may_overwrite(data):
+        if data.get("fromSpare"):
+            out = {k: v for k, v in data.items() if k not in _LOCK_INTERNAL and k != "brokenSince"}
+        elif data.get("broken"):
+            out = {k: data[k] for k in ("brokenSince", "failures", "waitUntil") if k in data}  # 해시 없이 표시만 → 다시 켜도 잠김
+        else:
+            out = {k: v for k, v in data.items() if k not in _LOCK_INTERNAL}
+        try:
+            _lock_write(out)
+            _app_lock.pop("mem", None)
+            return True
+        except OSError:
+            pass
+    _app_lock["mem"] = {"failures": data.get("failures") or 0, "waitUntil": data.get("waitUntil") or 0}
+    return False
+
+
+def _lock_write_spare(data: dict[str, Any]) -> None:
+    """사본을 지금 해시로 맞춘다. 못 쓰면 지운다 — 옛 네 자리가 든 사본이 남아 다시 통하면 안 된다."""
+    spare = {k: data[k] for k in ("version", "salt", "hash", "iterations", "idleMinutes", "setAt") if k in data}
+    try:
+        atomic_write_text(APP_LOCK_SPARE, json.dumps(spare, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        try:
+            APP_LOCK_SPARE.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _lock_spare_matches(data: dict[str, Any]) -> bool:
+    spare, state = _lock_file(APP_LOCK_SPARE)
+    return state == "ok" and spare.get("hash") == data.get("hash") and spare.get("salt") == data.get("salt")
+
+
+def _unlink_retry(path: Path) -> bool:
+    """지운다(없으면 됨). 잠깐 잡혀 있으면 몇 번 다시. 못 지우면 False."""
+    for attempt in range(4):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            if attempt < 3:
+                time.sleep(0.05)
+    return False
+
+
+def _spare_keep() -> str | None:
+    """사본을 지우기 전에 내용을 쥐어 둔다(_spare_put_back 용). 없거나 못 읽으면 None."""
+    try:
+        return APP_LOCK_SPARE.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _spare_put_back(text: str | None) -> None:
+    """본 파일 쓰기·지우기가 실패했으면 먼저 지운 사본을 되돌린다. 본 파일이 깨진 채 사본으로 확인하던 중이면(fromSpare)
+    사본만 사라져, 다시 켰을 때 주인이 못 연다(2026-12-23 3차 확인 3). 되돌리기도 실패하면 어쩔 수 없다."""
+    if text is None or APP_LOCK_SPARE.exists():
+        return
+    try:
+        atomic_write_text(APP_LOCK_SPARE, text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _lock_remove_files() -> bool:
+    """잠금을 끌 때: 사본부터 지운다(본 파일만 지워지고 옛 사본이 남지 않게). 못 지우면 False — 본 파일을 못 지웠으면
+    지운 사본을 되돌린다(켜진 채 남는 잠금이 사본 없이 남지 않게)."""
+    old_spare = _spare_keep()
+    if not _unlink_retry(APP_LOCK_SPARE):
+        return False
+    if not _unlink_retry(APP_LOCK_PATH):
+        _spare_put_back(old_spare)
+        return False
+    return True
 
 
 def _pin_hash(pin: str, salt: str, iterations: int) -> str:
@@ -4754,15 +5786,17 @@ def _lock_check(data: dict[str, Any], pin: str) -> bool:
 
 def _lock_count(data: dict[str, Any], good: bool) -> None:
     if good:
-        if data.get("failures") or data.get("waitUntil"):
-            data["failures"], data["waitUntil"] = 0, 0
-            _lock_write(data)
+        dirty = data.get("failures") or data.get("waitUntil") or data.get("fromSpare")
+        data["failures"], data["waitUntil"] = 0, 0
+        _app_lock.pop("mem", None)
+        if dirty:
+            _lock_save(data)  # 사본으로 맞았으면 여기서 본 파일이 되살아난다
         return
     failures = int(data.get("failures") or 0) + 1
     data["failures"] = failures
     if failures % LOCK_TRIES == 0:
         data["waitUntil"] = time.time() + min(30 * 2 ** (failures // LOCK_TRIES - 1), 900)
-    _lock_write(data)
+    _lock_save(data)
 
 
 def _lock_fail(data: dict[str, Any], message: str) -> dict[str, Any]:
@@ -4773,20 +5807,32 @@ def _lock_fail(data: dict[str, Any], message: str) -> dict[str, Any]:
     return {"ok": False, "message": message, "waitSeconds": wait, "triesLeft": 0 if wait else left}
 
 
-def _account_passwords(unseal: bool = True) -> list[str]:
-    """비밀번호를 잊었을 때 확인용: 앱에 이미 저장된 학교 메일·LMS 비밀번호 (새로 저장하는 것은 없다).
+def _account_secrets(unseal: bool = True) -> tuple[list[str], str]:
+    """비밀번호를 잊었을 때 확인용: 앱에 이미 저장된 학교 메일·LMS 비밀번호 (새로 저장하는 것은 없다) → (값들, 못 꺼낸 까닭).
     체험 중이어도 진짜 데이터 폴더의 config.json 을 본다. unseal=False 면 있는지만 본다 — 맥은 꺼낼 때마다
-    키체인을 열므로, 상태를 물을 때(GET /api/lock)는 꺼내지 않는다."""
-    data = read_json(AUTOSAVER_ROOT / "config.json", {})
-    data = data if isinstance(data, dict) else {}
-    out = []
+    키체인을 열므로, 상태를 물을 때(GET /api/lock)는 꺼내지 않는다.
+    표시·암호문은 있는데 못 꺼냈으면 까닭을 준다 — 예전엔 '저장된 비밀번호가 없어요' 라고 해서 헷갈렸다(검토 5)."""
+    data = _read_config_quiet(AUTOSAVER_ROOT / "config.json")  # UTF-8 이 아닌 설정이어도 잠금 화면이 500 으로 깨지지 않게
+    out: list[str] = []
+    problem = ""
     for key in ("SCHOOL_EMAIL_PASSWORD", "LMS_PASSWORD"):
         value = data.get(key)
-        if unseal and isinstance(value, str) and value.startswith(_SECRET_PREFIXES):
-            value = dpapi_unprotect(value)
-        if isinstance(value, str) and value:
-            out.append(value)
-    return out
+        if not isinstance(value, str) or not value:
+            continue
+        if unseal and value.startswith(_SECRET_PREFIXES):
+            plain = dpapi_unprotect(value)
+            if not plain:
+                if not problem:
+                    problem = (secret_store.read_problem("학교 계정 비밀번호", secret_store.last_error() or "까닭을 알 수 없음")
+                               if secret_store.is_marker(value) else LOCK_ACCOUNT_UNREADABLE)
+                continue
+            value = plain
+        out.append(value)
+    return out, problem
+
+
+def _account_passwords(unseal: bool = True) -> list[str]:
+    return _account_secrets(unseal)[0]
 
 
 def app_locked() -> bool:
@@ -4794,22 +5840,32 @@ def app_locked() -> bool:
         return False
     with _app_lock_mutex:
         if _app_lock["locked"] is None:
-            _app_lock["locked"] = _lock_on(_lock_read())
+            data = _lock_read()
+            _app_lock["locked"] = _lock_enabled(data)
+            if _lock_on(data) and not _lock_broken(data) and _lock_file(APP_LOCK_SPARE)[1] != "missing" \
+                    and not _lock_spare_matches(data):
+                # 켤 때 본 파일이 멀쩡한데 사본 해시가 다르면 본 파일에 맞춘다 — 1.12.69 같은 옛 판에서 바꾸면 사본은 그대로라,
+                # 그 뒤 본 파일이 깨지면 옛 네 자리가 통했다(2026-12-23 2차 확인 3)
+                _lock_write_spare(data)
         return bool(_app_lock["locked"])
 
 
 def lock_status() -> dict[str, Any]:
     data = _lock_read()
-    on = _lock_on(data)
+    on = _lock_enabled(data)
+    has_account = bool(_account_passwords(unseal=False))
     idle = data.get("idleMinutes", 10)
     return {
         "ok": True,
         "available": not MULTI_USER_MODE,
         "enabled": on,
+        "broken": _lock_broken(data),
+        "needsNewPin": _lock_needs_new(data, has_account),
+        "skipCurrent": on and _lock_skip_current(data, has_account),
         "locked": app_locked(),
         "idleMinutes": idle if idle in LOCK_IDLE_CHOICES else 10,
         "waitSeconds": _lock_wait(data) if on else 0,
-        "canReset": on and bool(_account_passwords(unseal=False)),
+        "canReset": on and has_account,
     }
 
 
@@ -4817,13 +5873,21 @@ def lock_unlock(pin: str, open_it: bool = True) -> dict[str, Any]:
     """open_it=False 는 맞는지만 본다(설정의 '바꾸기' 첫 단계). 틀린 횟수는 똑같이 센다."""
     with _app_lock_mutex:
         data = _lock_read()
-        if not _lock_on(data):
+        if not _lock_enabled(data):
             _app_lock["locked"] = False
             return {"ok": True}
+        if not open_it and _lock_skip_current(data):
+            # 풀린 채 '바꾸기': 지금 비밀번호 없이 새로 정하기로 넘어간다(잠금 정보가 깨졌거나 막 계정으로 풀었음)
+            return {"ok": True, "skipCurrent": True, "needsNewPin": _lock_needs_new(data)}
+        if not _lock_on(data):
+            # 본 파일을 못 쓰고 사본도 없다 — 네 자리가 맞는지 알 수 없다(예전엔 아무 숫자로나 풀렸다, 점검 30)
+            return _lock_broken_reply(data, open_it)
         if _lock_wait(data):
             return _lock_fail(data, "")
         if not _lock_check(data, pin):
             return _lock_fail(data, "비밀번호가 맞지 않아요." if open_it else "지금 비밀번호가 맞지 않아요.")
+        if not data.get("unreadable") and not _lock_spare_matches(data):
+            _lock_write_spare(data)  # 1.12.69 까지 정한 사람은 사본이 없다 — 네 자리가 맞은 김에 만든다
         if not open_it:
             return {"ok": True}
         _app_lock["locked"] = False
@@ -4833,26 +5897,37 @@ def lock_unlock(pin: str, open_it: bool = True) -> dict[str, Any]:
 
 def lock_now() -> dict[str, Any]:
     with _app_lock_mutex:
-        if not _lock_on(_lock_read()):
+        data = _lock_read()
+        if not _lock_enabled(data):
             return {"ok": False, "message": "앱 잠금이 꺼져 있어요."}
+        if _lock_needs_new(data):
+            return {"ok": False, "needsNewPin": True, "message": LOCK_NOT_LOCKED}
         _app_lock["locked"] = True
+        _app_lock.pop("accountOk", None)  # 다시 잠갔으면 방금 계정으로 풀었다는 표시(accountOk)는 끝 — 다음에는 네 자리나 계정으로 다시 푼다
     return {"ok": True}
 
 
 def lock_set_pin(pin: str, current: str) -> dict[str, Any]:
-    """잠금 켜기(처음 정하기)와 비밀번호 바꾸기. 이미 켜져 있으면 지금 비밀번호부터 맞아야 한다."""
+    """잠금 켜기(처음 정하기)와 비밀번호 바꾸기. 이미 켜져 있으면 지금 비밀번호부터 맞아야 한다(본 파일이 깨졌으면 사본으로).
+    _lock_skip_current 면 지금 비밀번호 없이 받는다."""
     if not _PIN_RE.match(pin or ""):
         return {"ok": False, "message": "숫자 네 자리로 정해 주세요."}
     with _app_lock_mutex:
         data = _lock_read()
-        if _lock_on(data):
+        if _lock_skip_current(data):
+            pass
+        elif _lock_on(data):
             if _lock_wait(data):
                 return _lock_fail(data, "")
             if not _lock_check(data, current):
                 return _lock_fail(data, "지금 비밀번호가 맞지 않아요.")
+        elif _lock_broken(data):
+            return _lock_broken_reply(data, open_it=False)
+        if _lock_broken(data) and not _lock_may_overwrite(data):
+            return {"ok": False, "message": LOCK_UNREADABLE}
         salt = secrets.token_hex(16)
         idle = data.get("idleMinutes", 10)
-        _lock_write({
+        new = {
             "version": 1,
             "salt": salt,
             "hash": _pin_hash(pin, salt, LOCK_ITERATIONS),
@@ -4861,7 +5936,20 @@ def lock_set_pin(pin: str, current: str) -> dict[str, Any]:
             "failures": 0,
             "waitUntil": 0,
             "setAt": now_iso(),
-        })
+        }
+        # 옛 사본 지우기 → 본 파일 쓰기 → 새 사본 쓰기. 어디서 끊겨도 옛 해시가 사본에 남지 않는다. 예전엔 본 파일을 쓴 뒤
+        # 사본을 못 고치면(잡힘·읽기 전용·그 사이 꺼짐) 옛 네 자리가 사본에 남아, 본 파일이 깨지면 옛 번호로 열렸다(2차 확인 3)
+        old_spare = _spare_keep()
+        if not _unlink_retry(APP_LOCK_SPARE):
+            return {"ok": False, "message": LOCK_SAVE_FAIL}
+        try:
+            _lock_write(new)
+        except OSError:
+            _spare_put_back(old_spare)  # 본 파일은 옛 그대로 — 사본도 옛 그대로 되돌린다(3차 확인 3)
+            return {"ok": False, "message": LOCK_SAVE_FAIL}
+        _lock_write_spare(new)
+        _app_lock.pop("mem", None)
+        _app_lock.pop("accountOk", None)
         _app_lock["locked"] = False  # 정한 사람이 지금 쓰고 있다
     return {"ok": True, **lock_status()}
 
@@ -4869,12 +5957,21 @@ def lock_set_pin(pin: str, current: str) -> dict[str, Any]:
 def lock_turn_off(current: str) -> dict[str, Any]:
     with _app_lock_mutex:
         data = _lock_read()
-        if _lock_on(data):
+        if _lock_skip_current(data):
+            pass
+        elif _lock_on(data):
             if _lock_wait(data):
                 return _lock_fail(data, "")
             if not _lock_check(data, current):
                 return _lock_fail(data, "지금 비밀번호가 맞지 않아요.")
-        APP_LOCK_PATH.unlink(missing_ok=True)  # 앱이 만든 파일(해시만 든)이라 지워도 된다
+        elif _lock_broken(data):
+            return _lock_broken_reply(data, open_it=False)
+        if _lock_broken(data) and not _lock_may_overwrite(data):
+            return {"ok": False, "message": LOCK_UNREADABLE}
+        if not _lock_remove_files():  # 앱이 만든 파일(해시만 든)이라 지워도 된다. 사본도 함께
+            return {"ok": False, "message": LOCK_REMOVE_FAIL}
+        _app_lock.pop("mem", None)
+        _app_lock.pop("accountOk", None)
         _app_lock["locked"] = False
     return {"ok": True, **lock_status()}
 
@@ -4889,9 +5986,13 @@ def lock_set_idle(minutes: Any) -> dict[str, Any]:
     with _app_lock_mutex:
         data = _lock_read()
         if not _lock_on(data):
+            if _lock_broken(data):
+                return _lock_broken_reply(data, open_it=False)
             return {"ok": False, "message": "앱 잠금이 꺼져 있어요."}
         data["idleMinutes"] = minutes
-        _lock_write(data)
+        if not _lock_save(data):  # 사본으로 맞춘 상태면 본 파일도 여기서 되살아난다
+            return {"ok": False, "message": LOCK_UNREADABLE if data.get("unreadable") else LOCK_SAVE_FAIL}
+        _lock_write_spare(data)
     return {"ok": True, **lock_status()}
 
 
@@ -4899,22 +6000,35 @@ def lock_reset_with_account(password: str) -> dict[str, Any]:
     """비밀번호를 잊었을 때: 앱에 저장된 학교 메일(또는 LMS) 비밀번호가 맞으면 잠금을 끈다. 틀린 횟수는 네 자리와 함께 센다."""
     with _app_lock_mutex:
         data = _lock_read()
-        if not _lock_on(data):
+        if not _lock_enabled(data):
             _app_lock["locked"] = False
             return {"ok": True, "enabled": False}
         if _lock_wait(data):
             return _lock_fail(data, "")
-        saved = _account_passwords()
+        saved, problem = _account_secrets()
         if not saved:
-            return {"ok": False, "message": "앱에 저장된 학교 계정 비밀번호가 없어 여기서는 풀 수 없어요."}
+            return {"ok": False, "message": problem or LOCK_NO_ACCOUNT}
         good = any(secrets.compare_digest(str(password or "").encode("utf-8"), p.encode("utf-8")) for p in saved)
-        _lock_count(data, good)
         if not good:
+            _lock_count(data, False)
             return _lock_fail(data, "학교 계정 비밀번호가 맞지 않아요.")
-        APP_LOCK_PATH.unlink(missing_ok=True)
+        # 맞다 — 파일을 지우기 전에 먼저 푼다. 예전엔 지우기가 실패하면 500(파일 전체 경로가 화면에)이고 계속 잠겨 있었다(검토 2)
         _app_lock["locked"] = False
+        _app_lock.pop("mem", None)
+        if data.get("broken") and not data.get("brokenSince"):
+            _lock_keep_broken()  # 못 남겨도 푼다 — 학생이 앱을 못 여는 것보다 낫다
+        removed = _lock_remove_files()
+        # 못 지웠을 때만: 이번 실행에서는 지금 비밀번호 없이 새로 정하거나 끈다(_lock_skip_current). 지웠으면 남기지 않는다 —
+        # 남으면 같은 데이터 폴더를 쓰는 다른 프로세스가 새로 켠 잠금을 비밀번호 없이 끌 수 있었다(3차 확인 5)
+        if removed:
+            _app_lock.pop("accountOk", None)
+        else:
+            _app_lock["accountOk"] = True
     BOOT.setdefault("unlock", time.time())
-    return {"ok": True, "enabled": False}
+    status = lock_status()
+    if not removed:
+        return {**status, "ok": True, "message": LOCK_RESET_KEPT}
+    return {**status, "ok": True}
 
 
 def get_tutorial_state(workspace: UserWorkspace) -> dict[str, Any]:
@@ -5933,9 +7047,9 @@ def get_notices(workspace: UserWorkspace, refresh: bool = False) -> dict[str, An
     return result
 
 
-def get_my_events(workspace: UserWorkspace) -> dict[str, Any]:
-    """사용자가 캘린더에서 직접 만든 일정 목록."""
-    data = read_json(workspace.my_events_path, [])
+def get_my_events(workspace: UserWorkspace, strict: bool = False) -> dict[str, Any]:
+    """사용자가 캘린더에서 직접 만든 일정 목록. strict=True 는 고쳐 쓰려고 읽을 때(load_user_data)."""
+    data = load_user_data(workspace.my_events_path, []) if strict else read_json(workspace.my_events_path, [])
     items = data if isinstance(data, list) else []
     cleaned = []
     for item in items:
@@ -5992,7 +7106,12 @@ def save_my_event(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str
     if not date:
         raise ValueError("날짜를 선택해 주세요.")
 
-    events = get_my_events(workspace)["events"]
+    with user_data_lock(workspace.my_events_path):  # 읽기~쓰기 한 줄로: 0.01초 안에 두 저장이 겹치면 하나가 사라졌다
+        return _save_my_event(workspace, payload, title, date)
+
+
+def _save_my_event(workspace: UserWorkspace, payload: dict[str, Any], title: str, date: str) -> dict[str, Any]:
+    events = get_my_events(workspace, strict=True)["events"]
     event_id = str(payload.get("id", "")).strip()
     # 반복 규칙. 화면에서 펼쳐 그리므로 여기서는 규칙만 적어 둔다.
     repeat = str(payload.get("repeat", "")).strip()
@@ -6026,20 +7145,15 @@ def save_my_event(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str
     else:
         events.append(entry)
 
-    workspace.root.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(workspace.my_events_path, 
-        json.dumps(events, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    save_user_data(workspace.my_events_path, events)  # 깨진 파일은 남긴 뒤 쓴다(2차 확인 4)
     return {"ok": True, "event": entry, "events": events}
 
 
 def delete_my_event(workspace: UserWorkspace, event_id: str) -> dict[str, Any]:
-    events = get_my_events(workspace)["events"]
-    remaining = [e for e in events if e.get("id") != event_id]
-    workspace.root.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(workspace.my_events_path, 
-        json.dumps(remaining, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    with user_data_lock(workspace.my_events_path):
+        events = get_my_events(workspace, strict=True)["events"]
+        remaining = [e for e in events if e.get("id") != event_id]
+        save_user_data(workspace.my_events_path, remaining)
     return {"ok": True, "removed": len(events) - len(remaining), "events": remaining}
 
 
@@ -6485,6 +7599,8 @@ def _run_process(workspace: UserWorkspace, kind: str, command: list[str] | None,
     # 메일을 새로 읽어온 뒤 구글 캘린더 자동 동기화 (설정에서 켠 경우에만)
     if kind in ("emails", "sync") and return_code == 0:
         auto_sync_calendar(workspace)
+        # 신청을 풀었는데 구글에 남은 밥 행사: 뒤에서 다시 지운다 (구글이 느려도 작업 마무리를 붙잡지 않게)
+        start_meal_google_retry(workspace, log_key=key)
 
     # 자동 작업이 도는 동안 사용자가 시킨 일이 있으면 이어서 시작한다
     with task_lock:
@@ -7815,7 +8931,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/config":
             payload = self.read_body_json()
-            values = write_config(workspace, payload)
+            try:
+                values = write_config(workspace, payload)
+            except ValueError as exc:  # 깨진 설정 파일을 남겨 두지 못해 저장하지 않았을 때(_keep_broken_config)
+                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.CONFLICT)
+                return
             if not MULTI_USER_MODE and "scheduleTime" in payload:
                 # 매일 전체 확인 시각을 바꿨으면 앱을 꺼 둬도 도는 예약 시각도 함께 (schtasks 가 느려 뒤에서)
                 threading.Thread(target=background_sync.refresh, args=(workspace.root, values), daemon=True).start()
@@ -8402,19 +9522,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if route == "/api/timetable/bulk":
             try:
                 payload = self.read_body_json()
-                entries = payload.get("entries", [])
-                if not isinstance(entries, list) or not entries:
-                    raise ValueError("추가할 수업이 없습니다.")
-                if payload.get("replace"):
-                    _write_timetable(workspace, [], "")
-                saved = 0
-                for item in entries:
-                    try:
-                        save_timetable_entry(workspace, item)
-                        saved += 1
-                    except ValueError:
-                        continue
-                self.send_json({"ok": True, "saved": saved, **get_timetable(workspace)})
+                self.send_json(save_timetable_bulk(workspace, payload.get("entries", []), bool(payload.get("replace"))))
             except Exception as exc:
                 self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
@@ -8536,9 +9644,17 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if MULTI_USER_MODE:
                     raise ValueError("공유 웹사이트 모드에서는 쓰지 않습니다.")
                 on = bool(self.read_body_json().get("on"))
-                result = background_sync.apply(workspace.root, on, str(read_config(workspace).get("SCHEDULE_TIME", "08:00")))
-                if result.get("ok"):
-                    write_config(workspace, {"backgroundSync": on})
+                # 설정 저장이 된 뒤에 예약을 바꾼다. 예전엔 예약부터 바꾸고 저장이 거절되면(설정 파일을 못 엶) 예약만
+                # 바뀐 채 400 이었다(2026-12-23 검토 8). 예약을 못 바꾸면 저장한 값을 되돌린다
+                before = read_config(workspace, strict=True)
+                was = before.get("BACKGROUND_SYNC", True) is not False
+                values = write_config(workspace, {"backgroundSync": on})
+                result = background_sync.apply(workspace.root, on, str(values.get("SCHEDULE_TIME", "08:00")))
+                if not result.get("ok") and was != on:
+                    try:
+                        write_config(workspace, {"backgroundSync": was})
+                    except ValueError:
+                        pass  # 다음에 켤 때 refresh 가 설정대로 다시 맞춘다
                 self.send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -8669,7 +9785,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 )
                 self.send_json(result)
             except Exception as exc:
-                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+                self.send_json({"ok": False, "message": _google_error_text(exc)}, HTTPStatus.BAD_REQUEST)
             return
         if route == "/api/gcal/sync":
             try:
@@ -8689,9 +9805,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     calendar_name=config.get("GCAL_CALENDAR_NAME", "DGIST 메일 일정"),
                     token_path=str(workspace.token_path),
                 )
+                try:
+                    retry_meal_google_deletes(workspace)  # 신청을 풀었는데 구글에 남은 밥 행사도 이때 다시 지운다
+                except Exception as exc:
+                    print(f"[밥 행사] 남은 구글 일정을 다시 지우지 못했습니다: {exc}")
                 self.send_json(result)
             except Exception as exc:
-                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+                self.send_json({"ok": False, "message": _google_error_text(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
         if route == "/api/drive/pick":

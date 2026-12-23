@@ -61,10 +61,26 @@ _SENSITIVE = re.compile(
 _lock = threading.RLock()
 _job: dict[str, Any] = {"running": False, "kind": "", "step": "", "startedAt": None, "error": ""}
 _keeper_started = False
+# '연결 끊기' 세대. forget 이 올린다. 모으기·세션 확인은 시작할 때 번호를 쥐고, 끝에 세션을 다시 쓰기 전에
+# 번호가 그대로인지 _lock 안에서 본다. 안 보면 요청을 기다리던 작업이 끊은 뒤에 쿠키를 되살렸다(점검 17·29번).
+_generation = 0
+
+
+def _gen() -> int:
+    with _lock:
+        return _generation
+
+
+ENDED_MESSAGE = "포털 로그인이 끝났어요. 다시 연결해 주세요."
 
 
 class NeedsLogin(Exception):
     """포털 세션이 없거나 끝났다. 화면은 '포털 연결' 단추를 보여 준다."""
+
+
+class SessionUnreadable(NeedsLogin):
+    """세션 파일은 있는데 풀지 못했다. 데이터 폴더를 다른 컴퓨터로 옮겼거나, 맥에서 키체인 허락을 아직 못 받은 때다.
+    뒤엣것은 곧 풀리므로 '끝났다'(needsLogin)로 굳히지 않는다 — 굳히면 멀쩡한 로그인을 두고 본인인증을 다시 하게 된다."""
 
 
 # ===== 파일 =====
@@ -107,20 +123,52 @@ def _update_state(root: Path, **values: Any) -> dict[str, Any]:
         return data
 
 
-def _mark_alive(root: Path, **values: Any) -> None:
-    """세션이 살아 있음을 남긴다. 세션 수명을 재려면 처음 산 시각(aliveSince)이 있어야 하는데, 연결 말고 다른 길
-    (예전 판에서 옮겨 온 세션 등)로 들어온 세션은 그게 비어 있어 '처음 본 때'를 아래 끝으로 넣는다."""
+def _drop_job_error() -> None:
+    """지난 작업의 오류 문구를 치운다. 화면은 job.error 를 state.lastError 보다 먼저 보여 주므로, 상태가 바뀐 뒤에도
+    남아 있으면 '연결됨' 옆에 옛 키체인 안내가 떴다. 도는 작업이 있으면 그 작업이 끝나며 스스로 적는다."""
     with _lock:
+        if not _job["running"]:
+            _job["error"] = ""
+
+
+def _mark_alive(root: Path, gen: int | None = None, **values: Any) -> None:
+    """세션이 살아 있음을 남긴다. 세션 수명을 재려면 처음 산 시각(aliveSince)이 있어야 하는데, 연결 말고 다른 길
+    (예전 판에서 옮겨 온 세션 등)로 들어온 세션은 그게 비어 있어 '처음 본 때'를 아래 끝으로 넣는다.
+    gen 을 주면 그사이 '연결 끊기' 가 있었을 때 아무것도 남기지 않는다."""
+    with _lock:
+        if gen is not None and gen != _generation:
+            return
         state = read_state(root)
         if not state.get("aliveSince") or state.get("needsLogin"):
             values.setdefault("aliveSince", _now())
-        _update_state(root, connected=True, needsLogin=False, lastAliveAt=_now(), **values)
+        if state.get("unreadable"):
+            values.setdefault("lastError", "")
+            _drop_job_error()
+        _update_state(root, connected=True, needsLogin=False, unreadable=False, lastAliveAt=_now(), **values)
 
 
-def _mark_dead(root: Path, **values: Any) -> None:
+def _mark_unreadable(root: Path, gen: int, message: str) -> None:
+    """풀지 못함을 남긴다. 화면은 '다시 연결' 로 바뀌고, 15분마다 다시 풀어 봐서 되면 저절로 돌아온다(_mark_alive)."""
+    with _lock:
+        if gen == _generation and has_session(root):
+            _update_state(root, connected=False, unreadable=True, lastError=message)
+            _drop_job_error()
+
+
+def is_connected(root: Path) -> bool:
+    state = read_state(root)
+    return has_session(root) and not state.get("needsLogin") and not state.get("unreadable")
+
+
+def _mark_dead(root: Path, gen: int | None = None, **values: Any) -> None:
     """학교 서버가 세션을 끝냈을 때만 부른다 (사용자가 끊은 것은 수명 재기에 넣지 않는다).
     lastSessionMinutes 는 aliveSince→끝난 것을 안 때, 실제 끝은 lastAliveAt 과 diedAt 사이."""
     with _lock:
+        if gen is not None and gen != _generation:
+            return  # 그사이 사용자가 끊었다: 서버가 끊은 것으로 적지 않는다
+        # 못 풀던 로그인이 풀렸는데 이미 끝나 있던 때: 키체인 안내를 남기지 않는다
+        values = {"unreadable": False, "lastError": ENDED_MESSAGE, **values}
+        _drop_job_error()
         state = read_state(root)
         if not state.get("aliveSince"):  # 이미 끝난 것으로 남겼다
             _update_state(root, connected=False, needsLogin=True, **values)
@@ -129,9 +177,24 @@ def _mark_dead(root: Path, **values: Any) -> None:
                       lastSessionMinutes=_minutes_since(state.get("aliveSince")), aliveSince=None, **values)
 
 
-def read_info(root: Path) -> dict[str, Any]:
+def _saved_info(root: Path) -> dict[str, Any]:
     data = _read_json(info_path(root), {})
     return data if isinstance(data, dict) else {}
+
+
+def read_info(root: Path) -> dict[str, Any]:
+    """모아 둔 내 정보. 화면·Claude·시간표·알림이 모두 이것으로 읽는다.
+
+    지금 로그인한 학생의 것이 아니면 빈 dict 를 준다: 다른 학생으로 다시 연결한 직후 학적 요청이 실패하면 앞사람 파일이
+    남아 있어, 앞사람 성적이 새 사람 것처럼 보였다. 로그인 창에서 학번을 못 읽었을 때('')도 누구인지 모르므로 내주지 않는다
+    (한 번 모으면 학번이 적힌다). 파일은 지우지 않는다. 연결을 끊은 뒤에는 견줄 로그인이 없으므로 그대로 보여 준다."""
+    info = _saved_info(root)
+    if info and has_session(root):
+        session = _read_json(_dir(root) / "session.json", {})
+        current = str(session.get("studentNo") or "") if isinstance(session, dict) else ""
+        if current != str((info.get("profile") or {}).get("studentNo") or ""):
+            return {}
+    return info
 
 
 # ===== 세션 쿠키 =====
@@ -142,14 +205,25 @@ def _web_ui():
     return web_ui
 
 
-def _save_session(root: Path, cookies: list[dict[str, Any]], student_no: str) -> None:
+def _save_session(root: Path, cookies: list[dict[str, Any]], student_no: str, gen: int | None = None) -> bool:
+    """세션 쿠키를 암호화해 둔다. gen 을 주면 그사이 '연결 끊기' 가 없었을 때만 쓴다 (썼으면 True).
+
+    세대는 두 번 본다. 맥·리눅스의 dpapi_protect 는 암호문을 돌려주는 것이 아니라 키체인의 값을 바로 바꾸므로, 아래 _lock
+    안에서만 보면 끊고 새로 로그인한 뒤에 옛 확인이 새 쿠키를 덮었다. 키체인은 묻는 창 때문에 오래 막힐 수 있어 _lock 을
+    쥔 채 부르지 않는다. 그래서 첫 확인과 키체인 쓰기 사이의 아주 짧은 틈은 남는다."""
+    if gen is not None and gen != _gen():
+        return False
     keep = [
         {k: c.get(k) for k in ("name", "value", "domain", "path", "secure", "httpOnly")}
         for c in cookies
         if str(c.get("domain") or "").lstrip(".").endswith("dgist.ac.kr") and c.get("name") and c.get("value") is not None
     ]
     blob = _web_ui().dpapi_protect(json.dumps(keep), SESSION_LABEL)
-    _write_json(_dir(root) / "session.json", {"cookies": blob, "studentNo": student_no, "savedAt": _now()})
+    with _lock:
+        if gen is not None and gen != _generation:
+            return False
+        _write_json(_dir(root) / "session.json", {"cookies": blob, "studentNo": student_no, "savedAt": _now()})
+        return True
 
 
 def _load_session(root: Path) -> tuple[list[dict[str, Any]], str]:
@@ -160,7 +234,11 @@ def _load_session(root: Path) -> tuple[list[dict[str, Any]], str]:
     try:
         cookies = json.loads(raw)
     except ValueError:
-        raise NeedsLogin("저장한 포털 로그인을 풀지 못했어요. 다시 연결해 주세요.") from None
+        import secret_store
+
+        if secret_store.waiting():
+            raise SessionUnreadable("키체인에서 포털 로그인을 꺼내지 못했어요. 키체인 창에서 '항상 허용'을 눌러 주세요.") from None
+        raise SessionUnreadable("저장한 포털 로그인을 풀지 못했어요. 다시 연결해 주세요.") from None
     if not isinstance(cookies, list) or not cookies:
         raise NeedsLogin("포털에 아직 연결하지 않았어요.")
     return cookies, str(data.get("studentNo") or "")
@@ -171,11 +249,16 @@ def has_session(root: Path) -> bool:
 
 
 def forget(root: Path) -> None:
-    """연결 끊기: 세션 쿠키만 지운다. 모아 둔 내 정보(my_info.json)는 남긴다."""
-    path = _dir(root) / "session.json"
-    if path.exists():
-        path.unlink()
-    _update_state(root, connected=False, needsLogin=True, aliveSince=None, lastError="")
+    """연결 끊기: 세션 쿠키만 지운다. 모아 둔 내 정보(my_info.json)는 남긴다.
+    세대를 올려, 지금 요청을 기다리는 모으기·세션 확인이 끝나도 쿠키를 다시 쓰지 않게 한다."""
+    global _generation
+    with _lock:
+        _generation += 1
+        path = _dir(root) / "session.json"
+        if path.exists():
+            path.unlink()
+        _update_state(root, connected=False, needsLogin=True, unreadable=False, aliveSince=None, lastError="")
+        _drop_job_error()
 
 
 # ===== 포털 요청 =====
@@ -211,7 +294,7 @@ class Portal:
             final = resp.geturl()
             body = resp.read().decode("utf-8", errors="replace")
         if "auth.dgist.ac.kr" in final or "isign.dgist.ac.kr" in final or "/sso/business.jsp" in final:
-            raise NeedsLogin("포털 로그인이 끝났어요. 다시 연결해 주세요.")
+            raise NeedsLogin(ENDED_MESSAGE)
         return body
 
     def post(self, path: str, form: dict[str, Any]) -> Any:
@@ -221,7 +304,7 @@ class Portal:
         if body[0] not in "{[":
             # 세션이 끝나면 200 으로 SSO 로 보내는 작은 HTML(isign.dgist.ac.kr/login.html 로 POST)을 준다 (실측 497바이트)
             if "isign.dgist.ac.kr" in body or "sso/business" in body or "sendForm" in body:
-                raise NeedsLogin("포털 로그인이 끝났어요. 다시 연결해 주세요.")
+                raise NeedsLogin(ENDED_MESSAGE)
             raise ValueError(f"포털이 예상과 다른 답을 줬어요 ({path})")
         return json.loads(body)
 
@@ -291,10 +374,17 @@ GRID = {"_search": "false", "page": "1", "sord": "asc", "pageNum": "1"}
 def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """포털에서 내 정보를 다시 모아 my_info.json 에 쓴다. 세션이 없으면 NeedsLogin."""
     say = progress or (lambda _s: None)
+    gen = _gen()
     cookies, student_no = _load_session(root)
     portal = Portal(cookies, student_no)
     errors: dict[str, str] = {}
     info: dict[str, Any] = {"version": 1, "source": "my.dgist.ac.kr"}
+    # 칸마다 언제 받은 값인지. 한 칸이 실패하면 지난번 값을 그 시각과 함께 남긴다 — 예전에는 빈 info 로 덮어써
+    # 성적 요청 하나만 시간 초과가 나도 모아 둔 성적이 지워졌다(점검 23번).
+    prev = _saved_info(root)
+    prev_at = prev.get("fetchedAt") if isinstance(prev.get("fetchedAt"), dict) else {}
+    fetched_at: dict[str, str] = {}
+    started = _now()
 
     say("학적 확인")
     if not portal.student_no:
@@ -303,6 +393,8 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
     if not isinstance(base, dict) or not base.get("STUD_NO"):
         raise NeedsLogin("포털이 학적 정보를 주지 않았어요. 다시 연결해 주세요.")
     sno = str(base["STUD_NO"])
+    if str((prev.get("profile") or {}).get("studentNo") or "") != sno:
+        prev, prev_at = {}, {}  # 다른 학생으로 다시 연결했다: 앞사람의 옛 값을 이어 쓰지 않는다
     name = str(base.get("KOR_NM") or "")
     orgn = str(base.get("POSI_ORGN_CLSF_DCD") or "CMN12.03")
     who = {"searchStdNo": sno, "searchStdNm": name, "searchOrgn": orgn}
@@ -322,20 +414,40 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
         say(label)
         try:
             info[key] = fn()
+            fetched_at[key] = started
         except NeedsLogin:
             raise
         except Exception as exc:  # 한 칸이 실패해도 나머지는 모은다
             errors[key] = str(exc)[:200]
+            if key in prev:  # 지난번 값을 지우지 않는다. 학기 목록이면 아래 수강·시험도 지난 학기 목록으로 묻는다
+                info[key] = prev[key]
+                old = prev_at.get(key) or prev.get("updatedAt")
+                if old:
+                    fetched_at[key] = old
+
+    def not_emptied(had: Any, got: Any) -> None:
+        # 200 에 빈 답이 온 것. 학기·수강·성적은 한번 생기면 통째로 없어지지 않으므로, 전에 있었는데 비었으면 실패로 보고
+        # 옛 값을 남긴다. 시험·휴보강·예약·장학금은 정말 빌 수 있어 보지 않는다
+        if had and not got:
+            raise ValueError("포털이 빈 답을 줬어요")
 
     # 학기 목록 (수강한 학기, 최근 것 먼저)
     def semesters() -> list[dict[str, Any]]:
         data = portal.post("/ucr/ucrqTlsnInq/selectShyyShtm.do", {**who, "pageNum": "1", "pageSize": "9999"})
-        return [{"code": r.get("CODE"), "name": r.get("NAME"), "credits": _num(r.get("APLY_PNT"))} for r in _grid(data)]
+        out = [{"code": r.get("CODE"), "name": r.get("NAME"), "credits": _num(r.get("APLY_PNT"))} for r in _grid(data)]
+        not_emptied(any(t.get("code") for t in prev.get("semesters") or []), any(t["code"] for t in out))
+        return out
 
     step("semesters", "학기 목록", semesters)
     terms = [t for t in info.get("semesters") or [] if t.get("code")]
 
+    def need_terms() -> None:
+        # 학기 목록을 못 받았고 지난 것도 없으면, 학기마다 묻는 칸은 '없음' 이 아니라 '못 받음' 이다
+        if not terms and "semesters" in errors:
+            raise ValueError("학기 목록을 받지 못해 건너뛰었어요")
+
     def courses() -> list[dict[str, Any]]:
+        need_terms()
         out = []
         for term in terms:
             data = portal.post("/ucr/ucrqTlsnInq/list.do", {
@@ -346,6 +458,7 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
                     "category": "CPTN_DCD_NM", "area": "SBJT_L_NM", "field": "SBJT_FELD_NM", "subfield": "FELD_DETA_NM",
                     "kind": "LT_PRAC_DCD_NM", "grading": "MRKS_GV_MTHD_NM", "evaluation": "MRKS_APPR_MTHD_NM",
                     "time": "LEC_TIME", "enrolled": "TLSN_MEN"}), "credits": _num(r.get("PNT"))})
+        not_emptied(prev.get("courses"), out)
         return out
 
     step("courses", "수강 과목", courses)
@@ -358,6 +471,10 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
         total = portal.post("/ugd/ugdqMrksTotInq/selectSum.do", {
             "searchStdNo": sno, "searchOrgn": orgn, "pageNum": "1", "pageSize": "9999"})
         total = total if isinstance(total, dict) else {}
+        old = prev.get("grades") or {}
+        not_emptied(old.get("courses"), rows)
+        not_emptied(old.get("terms"), per_term)
+        not_emptied((old.get("summary") or {}).get("gpa") is not None, _num(total.get("GPA_AVG")) is not None)
         areas = {
             "기초필수": "BASIC_REQ_ACQ_PNT", "기초선택": "BASIC_ELE_ACQ_PNT", "심화필수": "INTSV_REQ_ACQ_PNT",
             "심화선택": "INTSV_ELE_ACQ_PNT", "전공": "MJ_ACQ_PNT", "공통": "CMN_ACQ_PNT", "선택": "CHOICE_ACQ_PNT",
@@ -382,6 +499,7 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
 
     # 이번 학기 성적: 학교가 정한 '성적 확인 기간' 에만 열린다 (그 밖에는 빈 답). 기간은 함께 적어 둔다
     def grade_window() -> dict[str, Any]:
+        need_terms()
         if not terms:
             return {}
         year, shtm = (str(terms[0]["code"]).split("/") + [""])[:2]
@@ -394,6 +512,7 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
     step("gradeWindow", "성적 확인 기간", grade_window)
 
     def makeups() -> list[dict[str, Any]]:
+        need_terms()
         out = []
         for term in terms[:2]:
             year, shtm = (str(term["code"]).split("/") + [""])[:2]
@@ -440,6 +559,7 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
     step("scholarships", "장학금", scholarships)
 
     def exams() -> list[dict[str, Any]]:
+        need_terms()
         if not terms:
             return []
         year, shtm = (str(terms[0]["code"]).split("/") + [""])[:2]
@@ -477,19 +597,24 @@ def collect(root: Path, progress: Callable[[str], None] | None = None) -> dict[s
 
     step("laborPayments", "인건비 지급", labor)
 
-    info["updatedAt"] = _now()
+    fetched_at["profile"] = started
+    info["updatedAt"] = started
+    info["fetchedAt"] = fetched_at
     info["errors"] = errors
-    _write_json(info_path(root), info)
-    _save_session(root, portal.cookies(), sno)
-    _mark_alive(root, lastCollectAt=info["updatedAt"], lastError="")
+    _write_json(info_path(root), info)  # 끊은 뒤라도 모은 정보는 남긴다 (끊기는 로그인만 지운다)
+    if _save_session(root, portal.cookies(), sno, gen):
+        _mark_alive(root, gen, lastCollectAt=info["updatedAt"], lastError="")
     return info
 
 
 def check_alive(root: Path) -> bool:
     """세션이 살아 있는지 가벼운 요청 하나로 본다 (학기 목록). 끝났으면 상태에 남긴다."""
+    gen = _gen()
     try:
         cookies, sno = _load_session(root)
-    except NeedsLogin:
+    except NeedsLogin as exc:
+        # 남기지 않으면 화면이 '연결됨' 에 머물고 자동 모으기만 조용히 멈췄다(점검 31번)
+        _mark_unreadable(root, gen, str(exc))
         return False
     portal = Portal(cookies, sno)
     try:
@@ -497,13 +622,12 @@ def check_alive(root: Path) -> bool:
                            {"searchStdNo": sno, "searchOrgn": "CMN12.03", "pageNum": "1", "pageSize": "9999"})
         ok = isinstance(data, dict)
     except NeedsLogin:
-        _mark_dead(root)
+        _mark_dead(root, gen)
         return False
     except (urllib.error.URLError, OSError, ValueError):
         return True  # 네트워크 탓이면 세션이 끝났다고 단정하지 않는다
-    if ok:
-        _save_session(root, portal.cookies(), sno)
-        _mark_alive(root)
+    if ok and _save_session(root, portal.cookies(), sno, gen):
+        _mark_alive(root, gen)
     return ok
 
 
@@ -598,6 +722,7 @@ def _run(kind: str, root: Path, work: Callable[[Callable[[str], None]], None]) -
         if _job["running"]:
             return False, "이미 포털에서 가져오는 중이에요."
         _job.update(running=True, kind=kind, step="", startedAt=_now(), error="")
+        gen = _generation
 
     def say(text: str) -> None:
         with _lock:
@@ -606,11 +731,17 @@ def _run(kind: str, root: Path, work: Callable[[Callable[[str], None]], None]) -
     def body() -> None:
         try:
             work(say)
+        except SessionUnreadable as exc:  # 서버가 끊은 것이 아니라 세션 수명 기록에 넣지 않는다
+            _mark_unreadable(root, gen, str(exc))
+            with _lock:
+                _job["error"] = str(exc)
         except NeedsLogin as exc:
             if kind == "refresh":  # 모으다가 세션이 끝난 것 (연결 중 창을 닫은 것은 수명과 상관없음)
-                _mark_dead(root, lastError=str(exc))
+                _mark_dead(root, gen, lastError=str(exc))
             else:
-                _update_state(root, connected=False, needsLogin=True, lastError=str(exc))
+                with _lock:
+                    if gen == _generation:
+                        _update_state(root, connected=False, needsLogin=True, lastError=str(exc))
             with _lock:
                 _job["error"] = str(exc)
         except Exception as exc:
@@ -631,7 +762,7 @@ def start_connect(root: Path, login_id: str, password: str) -> tuple[bool, str]:
     def work(say: Callable[[str], None]) -> None:
         say("로그인 창 여는 중")
         asyncio.run(_login(root, login_id, password, say))
-        _update_state(root, connected=True, needsLogin=False, aliveSince=_now(), lastAliveAt=_now(), lastError="",
+        _update_state(root, connected=True, needsLogin=False, unreadable=False, aliveSince=_now(), lastAliveAt=_now(), lastError="",
                       connectedAt=_now())
         collect(root, say)
 
@@ -649,7 +780,7 @@ def overview(root: Path) -> dict[str, Any]:
     state = read_state(root)
     return {
         "ok": True,
-        "connected": has_session(root) and not state.get("needsLogin"),
+        "connected": is_connected(root),
         "hasSession": has_session(root),
         "state": {k: state.get(k) for k in ("lastCollectAt", "lastAliveAt", "aliveSince", "diedAt", "lastError",
                                              "lastSessionMinutes", "connectedAt")},
@@ -659,6 +790,12 @@ def overview(root: Path) -> dict[str, Any]:
 
 
 # ===== 앱이 떠 있는 동안 =====
+
+def _collect_due(root: Path) -> bool:
+    """다시 모을 때인가. 보여 줄 것이 없으면(다른 학생으로 바꾼 직후 실패 등) 6시간을 기다리지 않는다."""
+    age = _minutes_since(read_state(root).get("lastCollectAt"))
+    return age is None or age >= AUTO_COLLECT_HOURS * 60 or not read_info(root)
+
 
 def start_keeper(root_of: Callable[[], Path | None]) -> None:
     """KEEPALIVE_MINUTES 마다 세션을 보고, AUTO_COLLECT_HOURS 가 지났으면 다시 모은다. 연결 안 한 사람은 아무 요청도 안 한다."""
@@ -676,9 +813,7 @@ def start_keeper(root_of: Callable[[], Path | None]) -> None:
                 if root is not None and has_session(root) and not read_state(root).get("needsLogin") \
                         and not job_status()["running"]:
                     if check_alive(root):
-                        last = read_state(root).get("lastCollectAt")
-                        age = _minutes_since(last)
-                        if age is None or age >= AUTO_COLLECT_HOURS * 60:
+                        if _collect_due(root):
                             start_refresh(root)
             except Exception:
                 pass
@@ -698,7 +833,12 @@ def for_claude(root: Path, sections: list[str] | None = None, term: str = "") ->
     if not info:
         return {"connected": False, "message": "Not collected yet. Ask the user to open Daling > 나의 정보 and connect the student portal."}
     want = [s for s in (sections or SECTIONS) if s in SECTIONS]
-    out: dict[str, Any] = {"updatedAt": info.get("updatedAt"), "connected": has_session(root) and not read_state(root).get("needsLogin")}
+    out: dict[str, Any] = {"updatedAt": info.get("updatedAt"), "connected": is_connected(root)}
+    # 이번에 못 받아 지난번 값을 남긴 칸: 언제 받은 값인지 함께 준다 (점검 23번)
+    fetched = info.get("fetchedAt") if isinstance(info.get("fetchedAt"), dict) else {}
+    older = {k: fetched[k] for k in want if k in (info.get("errors") or {}) and fetched.get(k)}
+    if older:
+        out["olderSections"] = older
     for key in want:
         value = info.get(key)
         if term and isinstance(value, list):

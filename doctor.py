@@ -1123,7 +1123,17 @@ def _google_step(step: dict[str, Any], token_path: Path) -> None:
         _set(step, "ok", "연결됨 · " + " · ".join(x for x, on in (("Drive", drive), ("캘린더", cal)) if on))
     except Exception as exc:
         text = f"{type(exc).__name__}: {exc}"
-        if "invalid_grant" in text or "RefreshError" in text:
+        from calendar_sync import google_app_broken
+
+        if google_app_broken(text):
+            # 앱의 OAuth 클라이언트·Cloud 프로젝트가 지워졌다(2026-12-22 deleted_client). 다시 연결해도 같은 오류라 단추를 주지 않는다
+            _set(step, "fail", "앱의 구글 설정이 지워짐",
+                 "앱 쪽 문제라 다시 연결해도 낫지 않아요. 앱 업데이트를 기다려 주세요.", None, [text[:200]])
+        elif isinstance(exc, ValueError) and "refresh" not in text.lower():
+            # 빈 파일·반쯤 쓴 token.json (JSONDecodeError 도 ValueError)
+            _set(step, "fail", "구글 로그인 파일을 읽지 못함", "로그인 파일이 깨졌어요. 다시 연결해 주세요.",
+                 _fix("google", "구글 다시 연결"), [text[:200]])
+        elif "invalid_grant" in text or "RefreshError" in text:
             _set(step, "fail", "구글이 연결을 끊음 (invalid_grant)",
                  "구글 계정에서 권한을 해제했거나 오래 안 써서 연결이 끊겼어요. 다시 연결해 주세요.", _fix("google", "구글 다시 연결"))
         else:
