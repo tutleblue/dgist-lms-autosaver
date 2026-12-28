@@ -4956,6 +4956,231 @@ def save_timetable_bulk(workspace: UserWorkspace, items: Any, replace: bool = Fa
     return {"ok": True, "saved": len(fresh), "skipped": skipped, **get_timetable(workspace)}
 
 
+# ===== 후보 시간표 ('시간표 짜 보기') =====
+# 지금 시간표(timetable.json)는 시계·알림·캘린더가 모두 보고 있어, 짜 보는 것은 다른 파일(timetable_plans.json)에 둔다.
+# '내 시간표로 쓰기' 를 누를 때만 지금 시간표를 바꾸고, 그때 쓰던 것은 후보로 남긴다.
+PLAN_LIMIT = 30
+_TERM_VALUE_RE = re.compile(r"20\d\dCMN17\.(?:10|11|20|21)")
+
+
+def _plans_path(workspace: UserWorkspace) -> Path:
+    return workspace.root / "timetable_plans.json"
+
+
+def planning_term_value(now: datetime | None = None) -> str:
+    """시간표를 짤 학기: 11월부터는 다음 해 1학기, 5월부터는 2학기."""
+    now = now or datetime.now()
+    if now.month >= 11:
+        return f"{now.year + 1}CMN17.10"
+    return f"{now.year}CMN17.10" if now.month <= 4 else f"{now.year}CMN17.20"
+
+
+def plan_catalog(workspace: UserWorkspace, term: str, undergraduate: bool) -> dict[str, Any]:
+    """짤 학기의 개설과목. 체험 중엔 앱에 든 가장 새 목록으로 대신한다(학교에 묻지 않음)."""
+    term = term if _TERM_VALUE_RE.fullmatch(term or "") else planning_term_value()
+    found = get_course_catalog(workspace, term, undergraduate)
+    if not found.get("courses") and demo_mode.active():
+        level = "under" if undergraduate else "grad"
+        seeds = read_seed("seed_course_catalog.json").get("terms") or {}
+        keys = sorted(k for k in seeds if k.endswith(f"|{level}"))
+        if keys:
+            found, term = seeds[keys[-1]], keys[-1].partition("|")[0]
+    return {"term": term, "courses": [c for c in found.get("courses") or [] if c.get("slots")]}
+
+
+def _plan_course(raw: Any, index: int = 0) -> dict[str, Any]:
+    """후보에 담는 과목 하나를 검사해 저장할 모양으로. 요일·시각 규칙은 시간표 칸과 같다(_timetable_entry)."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("slots"), list) or not raw["slots"]:
+        raise ValueError("수업 정보가 올바르지 않습니다.")
+    base = {k: raw.get(k) or "" for k in ("title", "credit", "courseNo", "professor")}
+    cells = [_timetable_entry({**base, **slot, "id": "x"}) for slot in raw["slots"][:12] if isinstance(slot, dict)]
+    if not cells:
+        raise ValueError("수업 정보가 올바르지 않습니다.")
+    color = str(raw.get("color") or "")
+    return {
+        **{k: cells[0][k] for k in ("title", "credit", "courseNo", "professor")},
+        "section": str(raw.get("section") or "").strip()[:8],
+        "classification": str(raw.get("classification") or "").strip()[:20],
+        "color": color if color in TT_COLORS else TT_COLORS[index % len(TT_COLORS)],
+        "slots": [{k: c[k] for k in ("day", "start", "end", "room")} for c in cells],
+    }
+
+
+def _plans_of(data: dict[str, Any]) -> list[dict[str, Any]]:
+    plans = data.get("plans")
+    return [p for p in plans if isinstance(p, dict) and p.get("id") and isinstance(p.get("courses"), list)] if isinstance(plans, list) else []
+
+
+def _plan_history(workspace: UserWorkspace, term: str) -> tuple[set[str], int, int]:
+    """포털 기록에서 (이미 들은 과목의 번호·이름, 그 학기의 학년, 들은 과목 수). 연결한 적이 없으면 (빈 집합, 0, 0).
+
+    낙제(F·U·NR)는 다시 들어야 하니 뺀다. 짤 학기와 그 뒤의 수강 목록도 뺀다(이미 신청한 과목을 다시 짜 보는 중일 수 있다).
+    """
+    import portal_courses
+    import student_portal
+    import timetable_planner
+
+    info = student_portal.read_info(workspace.root)
+    target = portal_courses.term_order(f"{term[:4]}_{_TERM_CODE_NAMES.get(term[-2:], '')}")
+    failed: set[tuple[str, str]] = set()
+    for row in (info.get("grades") or {}).get("courses") or []:
+        if str(row.get("grade") or "").strip().upper() in {"F", "U", "NR"}:
+            failed.add((str(row.get("term")), str(row.get("code"))))
+    taken: set[str] = set()
+    count = 0
+    for row in info.get("courses") or []:
+        order = portal_courses.term_order(portal_courses.term_key(row.get("term", "")))
+        if order == (0, 0) or order >= target or (str(row.get("term")), str(row.get("code"))) in failed:
+            continue
+        count += 1
+        taken |= {timetable_planner.no_key(row.get("code")), timetable_planner.title_key(row.get("title"))}
+    try:
+        year = int((info.get("profile") or {}).get("year") or 0)
+        if year and str(info.get("updatedAt") or "")[:4] < term[:4]:
+            year += 1  # 지난해에 모은 학년
+    except (TypeError, ValueError):
+        year = 0
+    return taken - {""}, year, count
+
+
+def get_timetable_plans(workspace: UserWorkspace) -> dict[str, Any]:
+    data = read_json(_plans_path(workspace), {})
+    data = data if isinstance(data, dict) else {}
+    prefs = data.get("prefs") if isinstance(data.get("prefs"), dict) else {}
+    return {"ok": True, "plans": _plans_of(data), "prefs": prefs, "term": planning_term_value(), "currentTerm": current_term_key()}
+
+
+def plan_courses_view(workspace: UserWorkspace, term: str, undergraduate: bool) -> dict[str, Any]:
+    """짜기 화면에 줄 개설과목·전공 목록·내 이수 정보."""
+    import timetable_planner
+
+    found = plan_catalog(workspace, term, undergraduate)
+    _taken, year, count = _plan_history(workspace, found["term"])
+    return {"ok": True, **found, "majors": timetable_planner.major_options(found["courses"], undergraduate),
+            "year": year, "takenCount": count}
+
+
+def save_timetable_plan(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
+    """후보 하나를 새로 만들거나 고친다."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("courses", []), list):
+        raise ValueError("시간표 정보가 올바르지 않습니다.")
+    courses = [_plan_course(c, i) for i, c in enumerate(payload.get("courses", [])[:40])]
+    name = str(payload.get("name") or "").strip()[:30]
+    term = str(payload.get("term") or "")
+    plan_id = str(payload.get("id") or "").strip()
+    path = _plans_path(workspace)
+    with user_data_lock(path):
+        data = load_user_data(path, {})
+        plans = _plans_of(data)
+        plan = next((p for p in plans if p["id"] == plan_id), None)
+        if plan_id and plan is None:
+            raise ValueError("이미 지운 시간표예요.")
+        if plan is None:
+            if len(plans) >= PLAN_LIMIT:
+                raise ValueError(f"시간표는 {PLAN_LIMIT}개까지 만들 수 있어요. 안 쓰는 것을 지워 주세요.")
+            used = {p.get("name") for p in plans}
+            plan = {"id": f"plan-{secrets.token_hex(5)}",
+                    "name": name or next(f"{n}안" for n in range(1, PLAN_LIMIT + 2) if f"{n}안" not in used),
+                    "term": term if _TERM_VALUE_RE.fullmatch(term) else planning_term_value(),
+                    "level": "grad" if payload.get("level") == "grad" else "under"}
+            plans.append(plan)
+        elif name:
+            plan["name"] = name
+        plan["courses"] = courses
+        plan["updatedAt"] = datetime.now().isoformat(timespec="seconds")
+        data["plans"] = plans
+        save_user_data(path, data)
+    return {"ok": True, "id": plan["id"], "plans": plans}
+
+
+def delete_timetable_plan(workspace: UserWorkspace, plan_id: str) -> dict[str, Any]:
+    path = _plans_path(workspace)
+    with user_data_lock(path):
+        data = load_user_data(path, {})
+        data["plans"] = [p for p in _plans_of(data) if p["id"] != plan_id]
+        save_user_data(path, data)
+    return {"ok": True, "plans": data["plans"]}
+
+
+def order_timetable_plans(workspace: UserWorkspace, ids: Any) -> dict[str, Any]:
+    """끌어 놓은 차례대로. 목록에 없는 것은 뒤에 그대로 둔다."""
+    rank = {str(v): i for i, v in enumerate(ids)} if isinstance(ids, list) else {}
+    path = _plans_path(workspace)
+    with user_data_lock(path):
+        data = load_user_data(path, {})
+        data["plans"] = sorted(_plans_of(data), key=lambda p: rank.get(p["id"], len(rank)))
+        save_user_data(path, data)
+    return {"ok": True, "plans": data["plans"]}
+
+
+def _entries_to_plan_courses(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """시간표 칸들을 과목으로 묶는다(app.js ttCourseKey 와 같은 규칙: 학수번호, 없으면 이름)."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        key = str(entry.get("courseNo") or "").strip() or str(entry.get("title") or "").strip()
+        row = grouped.setdefault(key, {**entry, "slots": []})
+        row["slots"].append({k: entry.get(k) for k in ("day", "start", "end", "room")})
+    out = []
+    for index, row in enumerate(grouped.values()):
+        try:
+            out.append(_plan_course(row, index))
+        except ValueError:
+            continue
+    return out
+
+
+def apply_timetable_plan(workspace: UserWorkspace, plan_id: str) -> dict[str, Any]:
+    """후보를 내 시간표로. 쓰던 시간표는 '지난 시간표' 후보로 남긴다. 과목이 아닌 칸(근로장학·동아리: 학수번호도 학점도 없음)은
+    새 수업과 겹치지 않으면 그대로 둔다 — 포털대로 맞추기(apply_portal_timetable)와 같은 생각."""
+    path = _plans_path(workspace)
+    with user_data_lock(path), user_data_lock(workspace.timetable_path):
+        data = load_user_data(path, {})
+        plans = _plans_of(data)
+        plan = next((p for p in plans if p["id"] == plan_id), None)
+        if plan is None:
+            raise ValueError("이미 지운 시간표예요.")
+        fresh = [_timetable_entry({**{k: c.get(k) for k in ("title", "credit", "courseNo", "professor", "color")}, **slot, "id": ""})
+                 for c in plan["courses"] for slot in c["slots"]]
+        if not fresh:
+            raise ValueError("담은 수업이 없어요.")
+        old = [e for e in get_timetable(workspace, strict=True)["entries"] if isinstance(e, dict)]
+        kept = [e for e in old if not str(e.get("courseNo") or "").strip() and not str(e.get("credit") or "").strip()
+                and not any(_tt_overlaps(e, f) for f in fresh)]
+        before = _entries_to_plan_courses(old)
+        if before:
+            stamp = datetime.now()
+            plans.append({"id": f"plan-{secrets.token_hex(5)}", "name": f"지난 시간표 {stamp.month}/{stamp.day}", "term": "", "level": "under",
+                          "courses": before, "updatedAt": stamp.isoformat(timespec="seconds")})
+            data["plans"] = plans
+            save_user_data(path, data)  # 먼저 남긴다. 여기서 막히면 지금 시간표는 그대로다
+        _write_timetable(workspace, fresh + kept, "")
+    return {"ok": True, "plans": plans, "entries": fresh + kept, "saved": bool(before), "kept": len(kept)}
+
+
+def recommend_timetables(workspace: UserWorkspace, payload: dict[str, Any]) -> dict[str, Any]:
+    """조건에 맞는 시간표를 짠다. 조건은 다음에 그대로 뜨게 남긴다(못 남겨도 추천은 준다)."""
+    import timetable_planner
+
+    if not isinstance(payload, dict):
+        raise ValueError("조건이 올바르지 않습니다.")
+    cond = timetable_planner.read_conditions(payload)
+    undergraduate = payload.get("level") != "grad"
+    found = plan_catalog(workspace, str(payload.get("term") or ""), undergraduate)
+    if not found["courses"]:
+        raise ValueError("이 학기 개설과목이 아직 없어요. 다른 학기를 골라 주세요.")
+    taken, year, _count = _plan_history(workspace, found["term"])
+    result = timetable_planner.recommend(found["courses"], cond, taken=taken, year=year, undergraduate=undergraduate)
+    path = _plans_path(workspace)
+    try:
+        with user_data_lock(path):
+            data = load_user_data(path, {})
+            data["prefs"] = {**cond, "level": "under" if undergraduate else "grad"}
+            save_user_data(path, data)
+    except ValueError:
+        pass
+    return {"ok": True, "term": found["term"], **result}
+
+
 def delete_timetable_entry(workspace: UserWorkspace, entry_id: str) -> dict[str, Any]:
     with user_data_lock(workspace.timetable_path):
         data = get_timetable(workspace, strict=True)
@@ -8254,6 +8479,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if route == "/api/timetable":
             self.send_json({**get_timetable(workspace), "portalDiff": portal_diff_view(workspace)})
             return
+        if route == "/api/timetable/plans":
+            self.send_json(get_timetable_plans(workspace))
+            return
+        if route == "/api/timetable/plans/courses":
+            try:
+                self.send_json(plan_courses_view(workspace, params.get("term", [""])[0] or "", params.get("level", ["under"])[0] != "grad"))
+            except Exception as exc:
+                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         if route == "/api/timetable/lms-plan":
             # 이번 학기 LMS 과목과 개설과목의 수업 시간 ('시간표 편집' 위쪽 '내 LMS 과목')
             try:
@@ -9655,6 +9889,27 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/timetable/lms-seen":
             self.send_json(dismiss_lms_auto_notice(workspace))
+            return
+        if route.startswith("/api/timetable/plans/"):
+            action = route.rpartition("/")[2]
+            try:
+                payload = self.read_body_json()
+                if action == "save":
+                    result = save_timetable_plan(workspace, payload)
+                elif action == "delete":
+                    result = delete_timetable_plan(workspace, str(payload.get("id") or ""))
+                elif action == "order":
+                    result = order_timetable_plans(workspace, payload.get("ids"))
+                elif action == "apply":
+                    result = apply_timetable_plan(workspace, str(payload.get("id") or ""))
+                elif action == "recommend":
+                    result = recommend_timetables(workspace, payload)
+                else:
+                    self.send_json({"ok": False, "message": "없는 요청입니다."}, HTTPStatus.NOT_FOUND)
+                    return
+                self.send_json(result)
+            except Exception as exc:
+                self.send_json({"ok": False, "message": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
         if route == "/api/timetable/save":
             try:

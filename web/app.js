@@ -7964,6 +7964,7 @@ function bindEvents() {
   bindComposeFiles();
   bindMetricPeek();
   bindTimetable();
+  bindTimetablePlanner();
   bindBackup();
   bindShelves();
   bindQuicklinks();
@@ -9984,6 +9985,667 @@ function renderCatalog() {
         .join("")
     : `<p class="catalog-empty">${q ? "검색 결과가 없습니다." : "시간 정보가 있는 과목이 없습니다."}</p>`);
 }
+
+/* ===== 시간표 짜 보기 =====
+   후보 시간표를 여러 개 짜서 견주고, 조건을 넣어 추천받는다. 지금 시간표(state.timetable)는 시계·알림이 보고 있어
+   여기서는 읽기만 한다 — '내 시간표로 쓰기' 를 눌렀을 때만 서버가 바꾸고, 쓰던 것은 후보로 남긴다 (web_ui.apply_timetable_plan).
+   추천은 AI 가 아니라 계산이다 (timetable_planner.py). */
+const tp = {
+  plans: [], active: "now", view: "plan", term: "", level: "under", courses: [], majors: [], year: 0, takenCount: 0,
+  cond: null, results: null, problems: [], skipped: 0, busy: false, loading: false, error: "", saving: Promise.resolve(), load: 0,
+};
+const TP_COND = {
+  majors: [], must: [], exclude: [], notBefore: "", notAfter: "", lunch: false, offDays: [], minCredit: 15, maxCredit: 18,
+  liberal: true, basic: false, skipTaken: true, prefer: "",
+};
+
+const tpCredit = (value) => (Number.isInteger(value) ? String(value) : value.toFixed(1));
+const tpHours = (minutes) => {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  if (!h) return `${m}분`;
+  return m ? `${h}시간 ${m}분` : `${h}시간`;
+};
+const tpWhen = (slots) => portalWhen(slots.map((s) => `${TT_DAYS[s.day]} ${s.start}~${s.end}`).join(", "));
+const tpClash = (a, b) => a.slots.some((s) => b.slots.some((t) => ttOverlaps(s, t)));
+const tpSameCourse = (a, b) => ttCourseKey(a) === ttCourseKey(b);
+
+/** 지금 시간표의 칸들을 과목으로 묶는다 */
+function tpNowCourses() {
+  const map = new Map();
+  (state.timetable || []).forEach((e) => {
+    const key = ttCourseKey(e);
+    if (!map.has(key)) map.set(key, { ...e, slots: [] });
+    map.get(key).slots.push({ day: Number(e.day), start: e.start, end: e.end, room: e.room });
+  });
+  return [...map.values()];
+}
+
+function tpActive() {
+  return tp.plans.find((p) => p.id === tp.active) || null;
+}
+
+/** 견줄 값들. 서버의 timetable_planner.summarize 와 같은 셈이다 */
+function tpStats(courses) {
+  const days = new Map();
+  courses.forEach((c) => c.slots.forEach((s) => {
+    if (!days.has(Number(s.day))) days.set(Number(s.day), []);
+    days.get(Number(s.day)).push([ttMinutes(s.start), ttMinutes(s.end)]);
+  }));
+  let gap = 0;
+  let longest = 0;
+  let first = Infinity;
+  days.forEach((items) => {
+    items.sort((a, b) => a[0] - b[0]);
+    first = Math.min(first, items[0][0]);
+    longest = Math.max(longest, items.reduce((sum, [a, b]) => sum + b - a, 0));
+    let reach = items[0][1];
+    items.slice(1).forEach(([a, b]) => {
+      gap += Math.max(0, a - reach);
+      reach = Math.max(reach, b);
+    });
+  });
+  const credit = courses.reduce((sum, c) => sum + (parseFloat(c.credit) || 0), 0);
+  const majors = tp.cond?.majors || [];
+  const major = courses.filter((c) => majors.includes(tpMajorOf(c))).reduce((sum, c) => sum + (parseFloat(c.credit) || 0), 0);
+  return {
+    credit, major, gap, longest, count: courses.length,
+    first: Number.isFinite(first) ? first : null,
+    free: courses.length ? [0, 1, 2, 3, 4].filter((d) => !days.has(d)) : [],
+  };
+}
+
+function tpMajorOf(course) {
+  if (tp.level === "grad") return course.dept || tp.courses.find((c) => c.courseNo === course.courseNo)?.dept || "";
+  const prefix = (String(course.courseNo || "").match(/^[A-Za-z]*/) || [""])[0].toUpperCase();
+  return tp.majors.some((m) => m.key === prefix) ? prefix : "";
+}
+
+function tpClock(minutes) {
+  return minutes === null ? "–" : `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
+/** 시간표 그림. mini 는 견줄 때 쓰는 작은 것 */
+function tpGridHtml(courses, mini = false) {
+  const slots = courses.flatMap((c) => c.slots);
+  const days = slots.some((s) => Number(s.day) === 5) ? 6 : 5;
+  const from = Math.min(9, ...slots.map((s) => Math.floor(ttMinutes(s.start) / 60)));
+  const to = Math.max(18, ...slots.map((s) => Math.ceil(ttMinutes(s.end) / 60)));
+  const px = mini ? 0.3 : 0.8;
+  const hours = [];
+  for (let h = from; h < to; h += mini ? 3 : 1) hours.push(`<div class="tt-hour" style="top:${(h - from) * 60 * px}px"><span>${h}</span></div>`);
+  const cols = [];
+  for (let d = 0; d < days; d += 1) {
+    cols.push(`<div class="tt-col" data-day="${d}">${courses.map((c, i) => c.slots.filter((s) => Number(s.day) === d).map((s) => `
+      <div class="tt-block tone-${escapeHtml(TT_COLORS.includes(c.color) ? c.color : TT_COLORS[i % TT_COLORS.length])}"
+           style="top:${(ttMinutes(s.start) - from * 60) * px}px;height:${Math.max(mini ? 8 : 22, (ttMinutes(s.end) - ttMinutes(s.start)) * px)}px"
+           title="${escapeHtml(c.title)} · ${escapeHtml(s.start)}~${escapeHtml(s.end)}${s.room ? " · " + escapeHtml(s.room) : ""}">
+        <strong>${escapeHtml(c.title)}</strong>${mini ? "" : `<em>${escapeHtml(s.start)}~${escapeHtml(s.end)}</em>`}
+      </div>`).join("")).join("")}</div>`);
+  }
+  return `<div class="plan-grid ${mini ? "mini" : ""}" style="--tt-days:${days};--plan-hour:${60 * px}px" data-from="${from}" data-px="${px}">
+    <div class="tt-head"><div></div>${TT_DAYS.slice(0, days).map((n) => `<div class="tt-dayname">${n}</div>`).join("")}</div>
+    <div class="tt-body" style="height:${(to - from) * 60 * px}px"><div class="tt-hours">${hours.join("")}</div><div class="tt-cols">${cols.join("")}</div></div>
+  </div>`;
+}
+
+function tpFreeText(free) {
+  return free.length ? free.map((d) => TT_DAYS[d]).join("·") : "–";
+}
+
+/** 값 줄. best: 견줄 때 가장 나은 칸 이름들 */
+function tpStatsHtml(stats, best = new Set()) {
+  const row = (key, label, value) => `<div class="${best.has(key) ? "best" : ""}"><dt>${label}</dt><dd>${value}</dd></div>`;
+  return `<dl class="plan-stats">
+    ${row("credit", "학점", tpCredit(stats.credit))}
+    ${(tp.cond?.majors || []).length ? row("major", "희망 전공", tpCredit(stats.major)) : ""}
+    ${row("free", "공강", tpFreeText(stats.free))}
+    ${row("first", "첫 수업", tpClock(stats.first))}
+    ${row("gap", "빈 시간", tpHours(stats.gap))}
+    ${row("longest", "가장 긴 날", tpHours(stats.longest))}
+  </dl>`;
+}
+
+/** 여러 시간표에서 항목마다 가장 나은 것. 모두 같으면 표시하지 않는다 */
+function tpBest(list) {
+  const out = list.map(() => new Set());
+  const pick = { credit: (s) => s.credit, major: (s) => s.major, free: (s) => s.free.length, first: (s) => s.first ?? -1, gap: (s) => -s.gap, longest: (s) => -s.longest };
+  const filled = list.filter((s) => s.count);
+  if (filled.length < 2) return out;
+  Object.entries(pick).forEach(([key, value]) => {
+    const values = filled.map(value);
+    const top = Math.max(...values);
+    if (values.every((v) => v === top)) return;
+    list.forEach((s, i) => { if (s.count && value(s) === top) out[i].add(key); });
+  });
+  return out;
+}
+
+function tpRender() {
+  tpRenderTabs();
+  tpRenderMain();
+  tpRenderFind();
+}
+
+function tpRenderTabs() {
+  const tabs = $("#planTabs");
+  const on = (id) => tp.view === "plan" && tp.active === id;
+  const tab = (id, name, extra = "") => `<button type="button" class="plan-tab" data-plan-tab="${escapeHtml(id)}" aria-current="${on(id)}" ${extra}>${escapeHtml(name)}</button>`;
+  tabs.innerHTML = `
+    ${tab("now", tr("지금 시간표"))}
+    ${tp.plans.map((p) => tab(p.id, p.name, 'draggable="true"')).join("")}
+    <button type="button" class="plan-tab add" data-plan-new aria-label="새 시간표 만들기" title="새 시간표 만들기">＋</button>
+    <span class="plan-tabs-gap"></span>
+    ${tp.results ? `<button type="button" class="plan-tab" data-plan-view="results" aria-current="${tp.view === "results"}">추천 결과</button>` : ""}
+    ${tp.plans.length ? `<button type="button" class="plan-tab" data-plan-view="compare" aria-current="${tp.view === "compare"}">한눈에 비교</button>` : ""}`;
+}
+
+function tpRenderMain() {
+  const main = $("#planMain");
+  if (tp.view === "results") main.innerHTML = tpResultsHtml();
+  else if (tp.view === "compare") main.innerHTML = tpCompareHtml();
+  else main.innerHTML = tpPlanHtml();
+}
+
+function tpPlanHtml() {
+  const plan = tpActive();
+  const courses = plan ? plan.courses : tpNowCourses();
+  const empty = !courses.length
+    ? `<p class="plan-empty">${plan ? "'과목 찾기'에서 수업을 담아 보세요." : "지금 시간표가 비어 있어요. ＋를 눌러 새로 짜거나, 조건을 넣어 추천받아 보세요."}</p>` : "";
+  return `
+    <div class="plan-tools">
+      ${tpStatsHtml(tpStats(courses))}
+      <div class="plan-actions">
+        ${plan ? `
+          <button type="button" class="icon-button" data-plan-act="rename" title="이름 바꾸기" aria-label="이름 바꾸기">${iconHtml("edit")}</button>
+          <button type="button" class="icon-button" data-plan-act="copy" title="복사해서 새로 만들기" aria-label="복사해서 새로 만들기">${iconHtml("copy")}</button>
+          <button type="button" class="icon-button" data-plan-act="delete" title="지우기" aria-label="지우기">${iconHtml("trash")}</button>
+          <button type="button" class="button compact primary" data-plan-act="apply" ${courses.length ? "" : "disabled"}>내 시간표로 쓰기</button>`
+        : courses.length ? `<button type="button" class="button compact" data-plan-act="copy">복사해서 짜 보기</button>` : ""}
+      </div>
+    </div>
+    ${empty}
+    <div class="plan-grid-wrap">${tpGridHtml(courses)}</div>
+    ${plan && courses.length ? `<ul class="plan-courses">${courses.map((c, i) => tpCourseRow(c, i)).join("")}</ul>` : ""}`;
+}
+
+function tpCourseRow(c, i) {
+  // 같은 과목의 다른 분반으로 바로 바꾼다. 겹치는 분반은 고를 수 없게 하고 까닭을 적는다
+  const plan = tpActive();
+  const options = plan.term === tp.term && c.courseNo ? tp.courses.filter((x) => x.courseNo === c.courseNo) : [];
+  const others = plan.courses.filter((x) => x !== c);
+  const select = options.length > 1 && options.some((o) => o.section === c.section)
+    ? `<select data-plan-section="${i}" aria-label="분반 바꾸기">${options.map((o) => {
+        const clash = others.find((x) => tpClash(x, o));
+        return `<option value="${escapeHtml(o.section)}" ${o.section === c.section ? "selected" : ""} ${clash && o.section !== c.section ? "disabled" : ""}>${escapeHtml(o.section)}분반 · ${escapeHtml(shortText(o.professor || "", 12))} · ${escapeHtml(tpWhen(o.slots))}${clash && o.section !== c.section ? ` (${tr("겹침")})` : ""}</option>`;
+      }).join("")}</select>`
+    : `<span>${escapeHtml([c.professor, tpWhen(c.slots)].filter(Boolean).join(" · "))}</span>`;
+  return `<li><i class="tone-${escapeHtml(c.color || "coral")}"></i><strong title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</strong>${select}
+    <b>${c.credit ? `${escapeHtml(tpCredit(parseFloat(c.credit) || 0))}학점` : ""}</b>
+    <button type="button" class="icon-button" data-plan-remove="${i}" aria-label="빼기" title="빼기">${iconHtml("x")}</button></li>`;
+}
+
+function tpProblemText(p) {
+  const names = (p.titles || []).map((t) => `'${t}'`).join(", ");
+  if (p.kind === "missing") return `${names} 과목은 이 학기에 열리지 않아요.`;
+  if (p.kind === "clash") return `꼭 들을 과목 ${names}의 시간이 겹쳐 함께 들을 수 없어요.`;
+  if (p.kind === "credit") return `꼭 들을 과목만 ${tpCredit(p.need)}학점이에요. 최대 학점을 늘려 주세요.`;
+  if (p.kind === "short") return `최소 ${tpCredit(p.min)}학점을 채울 수 없어 ${tpCredit(p.best)}학점까지 짰어요.`;
+  return "조건에 맞는 과목이 없어요. 희망 전공을 더 고르거나 시간 조건을 풀어 보세요.";
+}
+
+const TP_BROKEN = { early: "이른 수업", late: "늦은 수업", offDay: "공강 요일 수업", lunch: "점심시간 수업" };
+
+function tpResultsHtml() {
+  const notes = tp.problems.map((p) => `<p class="plan-note">${escapeHtml(tpProblemText(p))}</p>`).join("");
+  if (!tp.results.length) return notes;
+  const stats = tp.results.map((r) => tpStats(r.courses));
+  const best = tpBest(stats);
+  return `${notes}<div class="plan-cards">${tp.results.map((r, i) => `
+    <article class="plan-card">
+      ${tpGridHtml(r.courses, true)}
+      ${tpStatsHtml(stats[i], best[i])}
+      <ul class="plan-picks">${r.courses.map((c, k) => `
+        <li><i class="tone-${TT_COLORS[k % TT_COLORS.length]}"></i><span title="${escapeHtml(tpWhen(c.slots))}${c.professor ? " · " + escapeHtml(c.professor) : ""}">${escapeHtml(c.title)}</span>
+          ${c.broken.length ? `<em>${c.broken.map((b) => TP_BROKEN[b]).join(" · ")}</em>` : ""}
+          ${c.must ? `<small>필수</small>` : `<button type="button" class="icon-button" data-plan-exclude="${escapeHtml(c.courseNo)}" title="이 과목 빼고 다시 추천" aria-label="이 과목 빼고 다시 추천">${iconHtml("x")}</button>`}
+        </li>`).join("")}</ul>
+      <button type="button" class="button compact ${r.kept ? "ghost" : "primary"}" data-plan-keep="${i}" ${r.kept ? "disabled" : ""}>${r.kept ? "담았어요" : "후보로 담기"}</button>
+    </article>`).join("")}</div>`;
+}
+
+function tpCompareHtml() {
+  const list = [{ id: "now", name: tr("지금 시간표"), courses: tpNowCourses() }, ...tp.plans].filter((p) => p.courses.length);
+  if (!list.length) return `<p class="plan-empty">담은 수업이 없어요.</p>`;
+  const stats = list.map((p) => tpStats(p.courses));
+  const best = tpBest(stats);
+  return `<div class="plan-cards">${list.map((p, i) => {
+    // 다른 안에는 없는 과목을 적어 무엇이 다른지 바로 보이게 한다
+    const only = p.id === "now" ? [] : p.courses.filter((c) => !list.some((q) => q !== p && q.id !== "now" && q.courses.some((x) => tpSameCourse(x, c))));
+    return `<article class="plan-card">
+      <button type="button" class="plan-card-name" data-plan-tab="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>
+      ${tpGridHtml(p.courses, true)}
+      ${tpStatsHtml(stats[i], best[i])}
+      ${only.length && list.length > 2 ? `<p class="plan-only"><b>여기에만</b> <span>${escapeHtml(only.map((c) => c.title).join(", "))}</span></p>` : ""}
+    </article>`;
+  }).join("")}</div>`;
+}
+
+/* ----- 과목 찾기 ----- */
+function tpMatches(query, limit) {
+  const q = query.trim().toLowerCase();
+  const flat = searchNorm(query);
+  const out = [];
+  for (let i = 0; i < tp.courses.length && out.length < limit; i += 1) {
+    const c = tp.courses[i];
+    if (c._norm === undefined) c._norm = searchNorm(catalogHaystack(c));
+    if (!q || catalogHaystack(c).includes(q) || c._norm.includes(flat)) out.push(i);
+  }
+  return out;
+}
+
+function tpRenderFind() {
+  const list = $("#planFindList");
+  if (!list) return;
+  if (tp.loading) { list.innerHTML = `<p class="catalog-empty">개설과목을 가져오는 중…</p>`; return; }
+  if (!tp.courses.length) { list.innerHTML = `<p class="catalog-empty">${escapeHtml(tp.error || tr("이 학기 개설과목이 아직 없어요. 다른 학기를 골라 주세요."))}</p>`; return; }
+  const plan = tpActive();
+  const mine = plan ? plan.courses : [];
+  const rows = tpMatches($("#planSearch").value, 60);
+  list.innerHTML = rows.map((i) => {
+    const c = tp.courses[i];
+    const has = mine.some((x) => x.courseNo === c.courseNo && x.section === c.section);
+    const clash = has ? null : mine.find((x) => !tpSameCourse(x, c) && tpClash(x, c));
+    return `<div class="catalog-row" data-plan-course="${i}">
+      <div class="catalog-main">
+        <strong title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</strong>
+        <span>${escapeHtml(c.courseNo)} · ${escapeHtml(c.section)}분반${c.professor ? " · " + escapeHtml(shortText(c.professor, 14)) : ""} · ${escapeHtml(tpCredit(parseFloat(c.credit) || 0))}학점</span>
+        <em>${escapeHtml(tpWhen(c.slots))}</em>
+        ${clash ? `<span class="plan-clash">시간 겹침 · ${escapeHtml(shortText(clash.title, 16))}</span>` : ""}
+      </div>
+      ${has ? `<span class="lms-tt-badge">넣음</span>` : `<button type="button" class="catalog-add" data-plan-add="${i}" aria-label="시간표에 넣기">＋</button>`}
+    </div>`;
+  }).join("") || `<p class="catalog-empty">검색 결과가 없습니다.</p>`;
+}
+
+function tpGhost(course) {
+  const grid = $("#planMain .plan-grid:not(.mini)");
+  if (!grid || tp.view !== "plan") return;
+  grid.querySelectorAll(".tt-ghost").forEach((el) => el.remove());
+  if (!course) return;
+  const from = Number(grid.dataset.from);
+  const px = Number(grid.dataset.px);
+  course.slots.forEach((s) => {
+    const ghost = document.createElement("div");
+    ghost.className = "tt-ghost tone-coral";
+    ghost.style.top = `${(ttMinutes(s.start) - from * 60) * px}px`;
+    ghost.style.height = `${(ttMinutes(s.end) - ttMinutes(s.start)) * px}px`;
+    ghost.innerHTML = `<strong>${escapeHtml(shortText(course.title, 16))}</strong>`;
+    grid.querySelector(`.tt-col[data-day="${s.day}"]`)?.appendChild(ghost);
+  });
+}
+
+/* ----- 조건 ----- */
+function tpRenderCond() {
+  const c = tp.cond;
+  const box = $("#planCond");
+  const chip = (attr, value, label, on) => `<button type="button" class="plan-chip" ${attr}="${escapeHtml(String(value))}" aria-pressed="${on}">${escapeHtml(label)}</button>`;
+  const options = (list, now) => list.map(([v, l]) => `<option value="${v}" ${String(v) === String(now) ? "selected" : ""}>${l}</option>`).join("");
+  const credits = Array.from({ length: 25 }, (_, i) => [i, `${i}`]);
+  const nameOf = (no) => tp.courses.find((x) => x.courseNo === no)?.title || no;
+  box.innerHTML = `
+    <div class="plan-cond-scroll">
+      <section><h3>희망 전공</h3><div class="plan-chips">${tp.majors.map((m) => chip("data-cond-major", m.key, m.label, c.majors.includes(m.key))).join("") || `<span class="plan-faint">${tp.loading ? "개설과목을 가져오는 중…" : "이 학기 개설과목이 아직 없어요."}</span>`}</div></section>
+      <section><h3>꼭 들을 과목</h3>
+        ${c.must.map((m, i) => {
+          const sections = tp.courses.filter((x) => x.courseNo === m.courseNo);
+          return `<div class="plan-must"><strong title="${escapeHtml(m.title)}">${escapeHtml(m.title)}</strong>
+            <select data-cond-section="${i}" aria-label="분반"><option value="">아무 분반</option>${sections.map((s) => `<option value="${escapeHtml(s.section)}" ${s.section === m.section ? "selected" : ""}>${escapeHtml(s.section)} · ${escapeHtml(shortText(s.professor || "", 10))} · ${escapeHtml(tpWhen(s.slots))}</option>`).join("")}</select>
+            <button type="button" class="icon-button" data-cond-unmust="${i}" aria-label="빼기" title="빼기">${iconHtml("x")}</button></div>`;
+        }).join("")}
+        <input type="search" id="planMustSearch" placeholder="과목 찾아 넣기" autocomplete="off" aria-label="꼭 들을 과목 찾기" />
+        <div class="plan-suggest" id="planSuggest"></div>
+      </section>
+      <section><h3>학점</h3><div class="plan-line"><select data-cond="minCredit" aria-label="최소 학점">${options(credits, c.minCredit)}</select><span>부터 최대</span><select data-cond="maxCredit" aria-label="최대 학점">${options(credits.slice(1), c.maxCredit)}</select><span>학점</span></div></section>
+      <section><h3>시간</h3><div class="plan-line">
+          <select data-cond="notBefore" aria-label="아침 수업">${options([["", "아침 수업 괜찮음"], ["09:30", "9시 30분 전 제외"], ["10:00", "10시 전 제외"], ["10:30", "10시 30분 전 제외"], ["11:00", "11시 전 제외"], ["13:00", "오전 수업 제외"]], c.notBefore)}</select>
+          <select data-cond="notAfter" aria-label="저녁 수업">${options([["", "저녁 수업 괜찮음"], ["18:00", "18시 이후 제외"], ["17:00", "17시 이후 제외"], ["16:00", "16시 이후 제외"]], c.notAfter)}</select></div>
+        <label class="plan-check"><input type="checkbox" data-cond="lunch" ${c.lunch ? "checked" : ""} /> 점심시간(12~13시) 비우기</label></section>
+      <section><h3>쉬는 요일</h3><div class="plan-chips">${TT_DAYS.slice(0, 5).map((d, i) => chip("data-cond-day", i, d, c.offDays.includes(i))).join("")}</div></section>
+      <section><h3>먼저 볼 것</h3><select data-cond="prefer" aria-label="먼저 볼 것">${options([["", "고르게"], ["days", "학교 가는 날 적게"], ["gaps", "수업 사이 빈 시간 적게"], ["spread", "하루에 몰리지 않게"]], c.prefer)}</select></section>
+      ${tp.level === "grad" ? "" : `<section><h3>남는 학점 채우기</h3>
+        <label class="plan-check"><input type="checkbox" data-cond="liberal" ${c.liberal ? "checked" : ""} /> 인문사회·교양</label>
+        <label class="plan-check"><input type="checkbox" data-cond="basic" ${c.basic ? "checked" : ""} /> 기초과목</label></section>`}
+      ${tp.takenCount ? `<label class="plan-check"><input type="checkbox" data-cond="skipTaken" ${c.skipTaken ? "checked" : ""} /> 이미 들은 과목 빼기</label>` : ""}
+      ${c.exclude.length ? `<section><h3>뺀 과목</h3><div class="plan-chips">${c.exclude.map((no) => `<button type="button" class="plan-chip" data-cond-unexclude="${escapeHtml(no)}" title="다시 넣기">${escapeHtml(nameOf(no))} ×</button>`).join("")}</div></section>` : ""}
+    </div>
+    <div class="plan-cond-foot"><button type="button" class="button primary" id="planRecommend" ${tp.busy || tp.loading || !tp.courses.length ? "disabled" : ""}>${tp.busy ? "짜는 중…" : "추천받기"}</button></div>`;
+}
+
+/** 조건 칸을 다시 그리되 스크롤 자리는 지킨다 */
+function tpRedrawCond() {
+  const top = $("#planCond .plan-cond-scroll")?.scrollTop || 0;
+  tpRenderCond();
+  const box = $("#planCond .plan-cond-scroll");
+  if (box) box.scrollTop = top;
+}
+
+function tpSuggest() {
+  const box = $("#planSuggest");
+  const query = $("#planMustSearch").value;
+  if (!query.trim()) { box.innerHTML = ""; return; }
+  const seen = new Set(tp.cond.must.map((m) => m.courseNo));
+  const rows = [];
+  for (const i of tpMatches(query, 400)) {
+    const c = tp.courses[i];
+    if (seen.has(c.courseNo)) continue;
+    seen.add(c.courseNo);
+    rows.push(`<button type="button" data-cond-must="${i}"><strong>${escapeHtml(c.title)}</strong><span>${escapeHtml(c.courseNo)}</span></button>`);
+    if (rows.length >= 6) break;
+  }
+  box.innerHTML = rows.join("") || `<p class="catalog-empty">검색 결과가 없습니다.</p>`;
+}
+
+async function tpRecommend() {
+  if (tp.busy) return;
+  if (tp.cond.minCredit > tp.cond.maxCredit) tp.cond.minCredit = tp.cond.maxCredit;
+  tp.busy = true;
+  tpRedrawCond();
+  const at = tp.load;
+  try {
+    const res = await api("/api/timetable/plans/recommend", { method: "POST", body: JSON.stringify({ ...tp.cond, term: tp.term, level: tp.level }) });
+    if (at !== tp.load) return; // 그사이 학기를 바꿨다
+    tp.results = res.plans;
+    tp.problems = res.problems || [];
+    tp.view = "results";
+    tpRender();
+    $("#planMain").scrollTop = 0;
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    tp.busy = false;
+    tpRedrawCond();
+  }
+}
+
+/* ----- 저장 ----- */
+/** 저장은 한 줄로 세운다. 빠르게 두 번 누르면 먼저 보낸 것이 나중에 닿아 옛 모습으로 돌아갈 수 있다 */
+function tpSend(action, body) {
+  const run = tp.saving.then(() => api(`/api/timetable/plans/${action}`, { method: "POST", body: JSON.stringify(body) }));
+  tp.saving = run.catch(() => {});
+  return run;
+}
+
+async function tpCreate(courses, name = "", term = tp.term) {
+  try {
+    const res = await tpSend("save", { name, term, level: tp.level, courses });
+    tp.plans = res.plans;
+    return res.id;
+  } catch (error) {
+    showToast(error.message);
+    return "";
+  }
+}
+
+async function tpUpdate(plan, courses) {
+  const before = plan.courses;
+  plan.courses = courses;
+  tpRender();
+  try {
+    await tpSend("save", { id: plan.id, courses });
+  } catch (error) {
+    plan.courses = before;
+    showToast(error.message);
+    tpRender();
+  }
+}
+
+async function tpAdd(course) {
+  let plan = tpActive();
+  if (!plan || plan.term !== tp.term) {
+    // 지금 시간표나 다른 학기 안을 보고 있었으면 새 안에 담는다
+    const id = await tpCreate([]);
+    if (!id) return;
+    tp.active = id;
+    plan = tpActive();
+  }
+  tp.view = "plan";
+  const out = plan.courses.filter((c) => !tpSameCourse(c, course) && tpClash(c, course));
+  const rest = plan.courses.filter((c) => !tpSameCourse(c, course) && !out.includes(c));
+  const used = new Set(rest.map((c) => c.color));
+  const color = TT_COLORS.find((x) => !used.has(x)) || TT_COLORS[rest.length % TT_COLORS.length];
+  await tpUpdate(plan, [...rest, { ...tpPlain(course), color }]);
+  if (out.length) showToast(`시간이 겹치는 수업을 빼고 넣었어요: ${shortText(out.map((c) => c.title).join(", "), 30)}`);
+}
+
+function tpPlain(c) {
+  const { title, credit, courseNo, professor, section, classification, slots, color } = c;
+  return { title, credit, courseNo, professor, section, classification, slots, color };
+}
+
+async function tpAct(act) {
+  const plan = tpActive();
+  if (act === "copy") {
+    const source = plan ? plan.courses : tpNowCourses();
+    const id = await tpCreate(source.map(tpPlain), "", plan?.term || tp.term);
+    if (id) { tp.active = id; tpRender(); }
+    return;
+  }
+  if (!plan) return;
+  if (act === "rename") {
+    const name = await uiPrompt("시간표 이름", plan.name, { title: "이름 바꾸기" });
+    if (!name || !String(name).trim()) return;
+    try {
+      tp.plans = (await tpSend("save", { id: plan.id, name: String(name).trim(), courses: plan.courses })).plans;
+      tpRender();
+    } catch (error) { showToast(error.message); }
+  } else if (act === "delete") {
+    if (plan.courses.length && !(await uiConfirm(`'${plan.name}' 시간표를 지울까요?`, { title: "시간표 지우기", danger: true, ok: "지우기" }))) return;
+    try {
+      const at = tp.plans.indexOf(plan);
+      tp.plans = (await tpSend("delete", { id: plan.id })).plans;
+      tp.active = tp.plans[Math.min(at, tp.plans.length - 1)]?.id || "now";
+      tpRender();
+    } catch (error) { showToast(error.message); }
+  } else if (act === "apply") {
+    const early = plan.term && state.semester?.code && plan.term > state.semester.code;
+    const message = "대시보드의 주간 시간표를 이 시간표로 바꿀까요? 지금 시간표는 '지난 시간표'로 남겨 둬요."
+      + (early ? " 아직 이 학기가 시작하지 않아 시계와 알림도 새 시간표를 따라가요." : "");
+    if (!(await uiConfirm(message, { title: "내 시간표로 쓰기", icon: "calendar", ok: "바꾸기" }))) return;
+    try {
+      const res = await tpSend("apply", { id: plan.id });
+      state.timetable = res.entries || [];
+      tp.plans = res.plans;
+      renderTimetable();
+      tpRender();
+      showToast("내 시간표를 바꿨어요.");
+    } catch (error) { showToast(error.message); }
+  }
+}
+
+/* ----- 열기 ----- */
+async function tpLoadCourses() {
+  const at = ++tp.load;
+  tp.loading = true;
+  tp.error = "";
+  tp.courses = [];
+  tp.majors = [];
+  tpRenderCond();
+  tpRender();
+  try {
+    const res = await api(`/api/timetable/plans/courses?term=${encodeURIComponent(tp.term)}&level=${tp.level}`);
+    if (at !== tp.load) return;
+    Object.assign(tp, { courses: res.courses, majors: res.majors, year: res.year, takenCount: res.takenCount, term: res.term });
+    $("#planTerm").value = res.term;
+    // 다른 과정·학기에는 없는 전공이 조건에 남지 않게
+    tp.cond.majors = tp.cond.majors.filter((k) => tp.majors.some((m) => m.key === k));
+  } catch (error) {
+    if (at !== tp.load) return;
+    tp.error = error.message;
+  }
+  tp.loading = false;
+  tpRenderCond();
+  tpRender();
+}
+
+async function openTimetablePlanner() {
+  const dialog = $("#planDialog");
+  if (!dialog.open) dialog.showModal();
+  tp.results = null;
+  tp.view = "plan";
+  tp.cond = tp.cond || { ...TP_COND };
+  try {
+    const [data, terms] = await Promise.all([api("/api/timetable/plans"), api("/api/course-terms")]);
+    tp.plans = data.plans;
+    tp.cond = { ...TP_COND, ...data.prefs };
+    tp.level = data.prefs.level === "grad" ? "grad" : "under";
+    tp.term = data.term;
+    if (tp.active !== "now" && !tpActive()) tp.active = "now";
+    const select = $("#planTerm");
+    select.innerHTML = terms.terms.map((x) => `<option value="${x.value}">${escapeHtml(x.label)}</option>`).join("");
+    select.value = tp.term;
+    $("#planLevel").value = tp.level;
+  } catch (error) {
+    showToast(error.message);
+  }
+  await tpLoadCourses();
+}
+
+async function tpSelect(id) {
+  tp.active = id;
+  tp.view = "plan";
+  const plan = tpActive();
+  if (plan?.term && (plan.term !== tp.term || plan.level !== tp.level)) {
+    // 그 안을 짠 학기의 과목을 보여 준다
+    tp.term = plan.term;
+    tp.level = plan.level === "grad" ? "grad" : "under";
+    tp.results = null;
+    $("#planTerm").value = tp.term;
+    $("#planLevel").value = tp.level;
+    await tpLoadCourses();
+    return;
+  }
+  tpRender();
+}
+
+function bindTimetablePlanner() {
+  const dialog = $("#planDialog");
+  if (!dialog) return;
+  $("#timetablePlan")?.addEventListener("click", openTimetablePlanner);
+  $("#planClose").addEventListener("click", () => dialog.close());
+  const change = () => {
+    tp.term = $("#planTerm").value;
+    tp.level = $("#planLevel").value;
+    tp.results = null;
+    if (tp.view === "results") tp.view = "plan";
+    tpLoadCourses();
+  };
+  $("#planTerm").addEventListener("change", change);
+  $("#planLevel").addEventListener("change", change);
+
+  dialog.addEventListener("click", async (event) => {
+    const hit = (attr) => event.target.closest(`[${attr}]`);
+    let el;
+    if ((el = hit("data-plan-tab"))) return void tpSelect(el.dataset.planTab);
+    if ((el = hit("data-plan-view"))) { tp.view = el.dataset.planView; return void tpRender(); }
+    if (hit("data-plan-new")) {
+      const id = await tpCreate([]);
+      if (id) { tp.active = id; tp.view = "plan"; tpRender(); tpSide("find"); }
+      return;
+    }
+    if ((el = hit("data-plan-act"))) return void tpAct(el.dataset.planAct);
+    if ((el = hit("data-plan-side"))) return void tpSide(el.dataset.planSide);
+    if ((el = hit("data-plan-add"))) return void tpAdd(tp.courses[Number(el.dataset.planAdd)]);
+    if ((el = hit("data-plan-remove"))) {
+      const plan = tpActive();
+      if (plan) tpUpdate(plan, plan.courses.filter((_c, i) => i !== Number(el.dataset.planRemove)));
+      return;
+    }
+    if ((el = hit("data-plan-keep"))) {
+      const result = tp.results[Number(el.dataset.planKeep)];
+      el.disabled = true;
+      if (await tpCreate(result.courses.map((c, i) => ({ ...tpPlain(c), color: TT_COLORS[i % TT_COLORS.length] })))) result.kept = true;
+      return void tpRender();
+    }
+    if ((el = hit("data-plan-exclude"))) {
+      tp.cond.exclude = [...new Set([...tp.cond.exclude, el.dataset.planExclude])];
+      return void tpRecommend();
+    }
+    if ((el = hit("data-cond-unexclude"))) tp.cond.exclude = tp.cond.exclude.filter((no) => no !== el.dataset.condUnexclude);
+    else if ((el = hit("data-cond-major"))) tpToggle("majors", el.dataset.condMajor);
+    else if ((el = hit("data-cond-day"))) tpToggle("offDays", Number(el.dataset.condDay));
+    else if ((el = hit("data-cond-unmust"))) tp.cond.must.splice(Number(el.dataset.condUnmust), 1);
+    else if ((el = hit("data-cond-must"))) {
+      const c = tp.courses[Number(el.dataset.condMust)];
+      tp.cond.must.push({ courseNo: c.courseNo, section: "", title: c.title });
+      tp.cond.exclude = tp.cond.exclude.filter((no) => no !== c.courseNo);
+    } else if (event.target.closest("#planRecommend")) return void tpRecommend();
+    else return;
+    tpRedrawCond();
+  });
+
+  dialog.addEventListener("change", (event) => {
+    const el = event.target;
+    if (el.dataset.cond) {
+      tp.cond[el.dataset.cond] = el.type === "checkbox" ? el.checked : el.dataset.cond.endsWith("Credit") ? Number(el.value) : el.value;
+    } else if (el.dataset.condSection !== undefined) {
+      tp.cond.must[Number(el.dataset.condSection)].section = el.value;
+    } else if (el.dataset.planSection !== undefined) {
+      const plan = tpActive();
+      const old = plan?.courses[Number(el.dataset.planSection)];
+      const next = old && tp.courses.find((c) => c.courseNo === old.courseNo && c.section === el.value);
+      if (next) tpUpdate(plan, plan.courses.map((c) => (c === old ? { ...tpPlain(next), color: old.color } : c)));
+    }
+  });
+  dialog.addEventListener("input", (event) => {
+    if (event.target.id === "planMustSearch") tpSuggest();
+    if (event.target.id === "planSearch") tpRenderFind();
+  });
+  const list = $("#planFindList");
+  list.addEventListener("pointerover", (event) => {
+    const row = event.target.closest("[data-plan-course]");
+    tpGhost(row ? tp.courses[Number(row.dataset.planCourse)] : null);
+  });
+  list.addEventListener("pointerleave", () => tpGhost(null));
+
+  // 이름표를 끌어 차례를 바꾼다
+  const tabs = $("#planTabs");
+  let held = "";
+  tabs.addEventListener("dragstart", (event) => {
+    held = event.target.closest?.('[draggable="true"]')?.dataset.planTab || "";
+    if (held) event.dataTransfer.effectAllowed = "move";
+  });
+  tabs.addEventListener("dragover", (event) => {
+    if (held && event.target.closest('[draggable="true"]')) event.preventDefault();
+  });
+  tabs.addEventListener("dragend", () => { held = ""; });
+  tabs.addEventListener("drop", async (event) => {
+    const target = event.target.closest('[draggable="true"]')?.dataset.planTab;
+    if (!held || !target || held === target) return;
+    event.preventDefault();
+    const box = event.target.closest('[draggable="true"]').getBoundingClientRect();
+    const moving = tp.plans.find((p) => p.id === held);
+    const rest = tp.plans.filter((p) => p !== moving);
+    rest.splice(rest.findIndex((p) => p.id === target) + (event.clientX > box.left + box.width / 2 ? 1 : 0), 0, moving);
+    held = "";
+    tp.plans = rest;
+    tpRenderTabs();
+    try { await tpSend("order", { ids: rest.map((p) => p.id) }); } catch (error) { showToast(error.message); }
+  });
+}
+
+function tpToggle(key, value) {
+  const list = tp.cond[key];
+  tp.cond[key] = list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
+}
+
+function tpSide(page) {
+  $("#planCond").hidden = page !== "cond";
+  $("#planFind").hidden = page !== "find";
+  document.querySelectorAll("[data-plan-side]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.planSide === page)));
+  if (page === "find") $("#planSearch").focus();
+}
+
 
 /* ===== 대시보드: 카드에 커서를 올리면 오른쪽에 상세가 뜬다 ===== */
 function peekRows(kind) {
@@ -14265,7 +14927,7 @@ const TOUR_STEPS = [
     tips: [
       "'시간표 편집'에서 개설과목을 찾아 넣기",
       "수업을 누르면 시간·장소를 고칠 수 있어",
-      "과목마다 다른 색으로 칠해 줘",
+      "'짜 보기'에서 여러 개 짜 보고 조건으로 추천받기",
     ],
   },
   {

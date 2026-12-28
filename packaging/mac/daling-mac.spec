@@ -83,6 +83,7 @@ hiddenimports = [
     # 나의 정보(학생포털). app.main·web_ui·claude_link 가 함수 안에서 불러온다
     "student_portal",
     "portal_courses",
+    "timetable_planner",
     "websockets.sync.client",
     "ai_cli",
     # 구글 라이브러리는 늦게 불러오는 곳이 있어 PyInstaller 가 놓친다

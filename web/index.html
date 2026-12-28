@@ -462,6 +462,10 @@
                     <button class="icon-button tt-import-icon" id="timetableImportImage" type="button" title="이미지로 가져오기 · 에브리타임 시간표를 캡처해서 넣기" aria-label="이미지로 가져오기">
                       <span class="icon" data-icon="file"></span>
                     </button>
+                    <button class="button compact ghost" id="timetablePlan" type="button" title="여러 개 짜서 비교하고, 조건으로 추천받기">
+                      <span class="icon" data-icon="grid"></span>
+                      짜 보기
+                    </button>
                     <button class="button compact ghost" id="timetableFromCatalog" type="button" title="과목을 찾아 넣거나 직접 고칩니다">
                       <span class="icon" data-icon="edit"></span>
                       시간표 편집
@@ -2094,6 +2098,34 @@
             <span>생활코딩 OAuth code 절차, 조회수 약 1.6만회</span>
           </a>
         </div>
+      </div>
+    </dialog>
+
+    <!-- 시간표 짜 보기: 후보를 여러 개 짜서 견주고 조건으로 추천받기 (app.js '시간표 짜 보기' 절, /api/timetable/plans*) -->
+    <dialog class="plan-dialog" id="planDialog" aria-labelledby="planTitle">
+      <header class="plan-head">
+        <h2 id="planTitle">시간표 짜 보기</h2>
+        <select id="planTerm" aria-label="학기 선택"></select>
+        <select id="planLevel" aria-label="과정 선택">
+          <option value="under">학부</option>
+          <option value="grad">대학원</option>
+        </select>
+        <button type="button" class="icon-button" id="planClose" aria-label="닫기"><span class="icon" data-icon="x"></span></button>
+      </header>
+      <nav class="plan-tabs" id="planTabs" aria-label="시간표 목록"></nav>
+      <div class="plan-body">
+        <main class="plan-main" id="planMain" tabindex="-1"></main>
+        <aside class="plan-side">
+          <div class="plan-side-tabs">
+            <button type="button" data-plan-side="cond" aria-pressed="true">조건으로 추천</button>
+            <button type="button" data-plan-side="find" aria-pressed="false">과목 찾기</button>
+          </div>
+          <div class="plan-side-page" id="planCond"></div>
+          <div class="plan-side-page" id="planFind" hidden>
+            <input type="search" id="planSearch" placeholder="과목명·교수·학수번호로 검색" autocomplete="off" />
+            <div class="plan-find-list" id="planFindList"></div>
+          </div>
+        </aside>
       </div>
     </dialog>
 

@@ -85,6 +85,10 @@ Daling.exe (PyInstaller onedir, Python 3.14)
     - `timetable.json` 에 쓰는 곳은 모두 `_write_timetable`(칸)이나 `save_user_data`(알림·표식) 를 거친다 — 칸을 고칠 때 `lmsAutoTerm`·`lmsAuto` 가 지워지지 않게(예전엔 entries·semester 만 다시 썼다), 깨진 파일은 원본을 남긴 뒤 쓰게(아래 '데이터 파일' 표).
     - 긴 과목명이 옆 창(300px)을 403px 로 밀어 검색 칸까지 잘렸다(실측) → `.lms-tt { contain: inline-size }`.
   - **한 번에 넣기** (`/api/timetable/bulk` `{entries, replace}` → `save_timetable_bulk`, 사진에서 읽은 시간표·개설강좌 담기): 칸마다 먼저 검사(`_timetable_entry`, 편집 창 저장과 같은 규칙)하고 파일은 한 번만 쓴다. 넣을 칸이 하나도 없으면 400 으로 끝나고 시간표는 그대로 — 글은 '지우고 새로 넣기'(`replace`)면 '넣을 수 있는 수업이 없어요. 시간표는 그대로 두었습니다.', 아니면(개설강좌 담기 등) '넣을 수 있는 수업이 없어요.'. 개설강좌 담기는 새 수업을 먼저 넣고, 넣기에 성공한 뒤에 겹치던 수업을 뺀다(2차 확인 7: 예전엔 먼저 빼고 넣어, 넣기가 거절되면 겹치던 수업만 사라졌다). 빼다 멈추면 시간표를 다시 받아 화면을 맞춘다. 잘못된 칸은 빼고 `skipped` 로 센다 — 화면은 뺀 칸이 있으면 'N개 수업을 넣고, 시간이 맞지 않는 M칸은 뺐습니다.'(사진에서 가져오기)·''과목' 추가 · 시간이 맞지 않는 M칸은 뺐습니다.'(개설강좌 담기)로 알린다(2026-12-23 검토 10). 넣는 칸은 늘 새 id. '지우고 새로 넣기'(`replace`)는 학기 표시를 예전처럼 비운다. 예전엔 replace 면 먼저 비우고 칸마다 저장해, 읽은 칸이 모두 잘못되면 기존 시간표만 지워진 채 `ok`·`saved 0` 이었다(2026-12-22 점검 27).
+  - **짜 보기**(`#planDialog`, `app.js` '시간표 짜 보기' 절): 후보 시간표를 30개까지 짜서 견주고 조건으로 추천받는다. 지금 시간표는 읽기만 하고, '내 시간표로 쓰기' 를 눌렀을 때만 바꾼다 — 쓰던 것은 '지난 시간표 월/일' 후보로 남고, 학수번호·학점이 없는 칸(근로장학 등)은 안 겹치면 그대로 둔다.
+    - 추천(`timetable_planner.py`)은 AI 가 아니라 계산이라 바깥 요청이 없다. 희망 전공·꼭 들을 과목(분반)·아침/저녁 제외·점심·쉬는 요일·최소~최대 학점·선호로 서로 다른 안을 6개까지. 꼭 들을 과목은 시간 조건보다 앞서고, 어긴 조건은 카드에 적는다. 실측 0.4초 안(전공 10개 모두 고르면 1.4초).
+    - 학부는 개설과목의 학과가 거의 '기초학부' 라 전공을 학수번호 앞글자(CSE·EE…)로 가린다. 이미 들은 과목은 포털을 연결했을 때만 뺀다(낙제는 남긴다). 선수과목·졸업요건은 자료가 없어 보지 않는다.
+    - 짤 학기: 11월부터 다음 해 1학기, 5월부터 2학기. 개설과목 보관본에 없으면 다른 학기를 고르라고 알린다.
 - 다가오는 마감, 다가오는 일정, 학교 공지, 학교 사이트 바로가기
 - 다가오는 마감 줄의 단추(제출하러 가기·지우기)는 마감 화면과 같은 `bindDeadlineActions` 를 쓴다. 1.12.55~71 에는 `map(deadlineRow)` 의 순번이 hidden 자리로 들어가 둘째 줄부터 '다시 보이기' 가 떴고, 눌러도 반응이 없었다.
 - 시험 기간 응원(`examSeason`, `EXAM_CHEERS`): 학사일정의 학부 중간·기말 시험 기준으로 7일 전(before)·시험 중(during)·마지막 날(last)·끝난 뒤 2일(after). 나우바 아래 줄에 짧은 문장(수업 중·직전 제외). 대시보드 인사 아래 줄(`#heroCheer`)은 1.12.13 에 뺐다(사용자: 거기엔 없어도 됨). 문장은 날짜로 골라 하루 동안 그대로. 나우바를 펼치면(수업이 없을 때) 달구 카드(`nowDalguCard`, `EXAM_DALGU`): 시기별 포즈·움직임(전 study/book 흔들림, 중 fight 주먹, 후 yay/lounge 폴짝)과 위 두 줄과 겹치지 않는 '달구가 하는 말'. 달구를 누르면 폴짝 뛰며 다음 말. 예전엔 펼친 칸이 나우바 아래 줄을 그대로 되풀이했다
@@ -434,6 +438,7 @@ GitHub raw에서 `UPDATE_FILES`를 모두 받은 뒤에만 덮어씁니다.
 | `timetable_import.py` | 에브리타임 링크, 시간표 이미지(Gemini), DGIST 개설과목 |
 | `course_meta.py` | 과목명에서 학기·학년 뽑기, 강의계획서 판별 |
 | `notice_board.py` | 홈페이지 공지 |
+| `timetable_planner.py` | 시간표 추천 계산 (저장·요청 없음) |
 | `shuttle.py` | 셔틀 시간표 |
 | `directory.py` | 조직도 검색 |
 | `fglp.py` | FGLP 파견 대학 데이터 |
@@ -517,6 +522,7 @@ GitHub raw에서 `UPDATE_FILES`를 모두 받은 뒤에만 덮어씁니다.
 | `/api/samsung-notes/send`, `/api/samsung-notes/organize` | 한 개 넣기(뒤에서), 노트 폴더 정리 |
 | `/api/timetable/save`, `/api/timetable/delete`, `/api/timetable/bulk`, `/api/timetable/import-link`, `/api/timetable/import-image` | 시간표 |
 | `/api/timetable/lms-plan` (GET), `/api/timetable/lms-apply`, `/api/timetable/lms-seen` | LMS 과목으로 시간표 채우기, 채웠다는 알림 닫기 |
+| `/api/timetable/plans`, `/api/timetable/plans/courses` (GET), `/api/timetable/plans/save`·`delete`·`order`·`apply`·`recommend` | 시간표 짜 보기: 후보 저장·차례·내 시간표로 쓰기·조건 추천 |
 | `/api/timetable/portal` `{sig, skip?}` | 시간표를 포털 수강 목록대로 맞추기 / 그대로 두기. 차이는 `/api/timetable` 의 `portalDiff` |
 | `/api/my-events/save`, `/api/my-events/delete`, `/api/export-ics` | 내 일정, ics 저장 |
 | `/api/mark-read`, `/api/mark-all-read`, `/api/delete-email`, `/api/restore-email` | 메일 상태 |
@@ -556,6 +562,7 @@ GitHub raw에서 `UPDATE_FILES`를 모두 받은 뒤에만 덮어씁니다.
 | `mail_images\` | 본문 그림 캐시 |
 | `upload_selection.json` | Drive 과목 선택, 숨긴 과목·마감·자료 |
 | `shelves.json` | 내 폴더 |
+| `timetable_plans.json` | 짜 보기 후보와 마지막 추천 조건 |
 | `timetable.json`, `my_events.json` | 시간표, 내 일정. 고쳐 쓰는 곳은 `user_data_lock`·`load_user_data`·`save_user_data`(밥 행사도 쓸 수 있게 이름 있는 함수)를 거친다(시간표 자동 채우기·알림 확인·포털 맞추기·학점 채우기까지, 3차 확인 1·2. `_timetable_raw` 는 화면에 보여 줄 때만). 잠금을 쥔 채 네트워크를 부르지 않는다: 읽기부터 쓰기까지 파일마다 한 잠금, 잠깐 못 열면 몇 번 다시 읽고 끝내 못 열면 '자료 파일을 열지 못해 저장하지 않았어요.', 깨진 파일(JSON·UTF-8 아님·모양이 다름)은 `<이름>.broken-<시각>` 으로 남긴 뒤 쓰고 못 남기면 '깨진 자료 파일을 따로 남기지 못해 저장하지 않았어요.'. 2026-12-23 2차 확인 4: 한글 중간에서 잘린 파일을 다음 저장이 사본 없이 덮었다(예전엔 400 으로 거절해 원본은 남았다). 내 일정 40개·시간표 30칸을 한꺼번에 저장해도 0개 잃음 |
 | `academic_calendar.json`, `notices.json`, `shuttle.json` | 캐시 |
 | `last_sync.json` | 마지막 자료 동기화 시각 |

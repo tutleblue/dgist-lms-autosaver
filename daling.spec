@@ -80,6 +80,8 @@ hiddenimports = [
     # 나의 정보(학생포털). app.main·web_ui·claude_link 가 함수 안에서 불러온다
     "student_portal",
     "portal_courses",
+    # 시간표 짜 보기 (web_ui 가 함수 안에서 불러온다)
+    "timetable_planner",
     "websockets.sync.client",
     "ai_cli",
     "winrt.windows.storage",

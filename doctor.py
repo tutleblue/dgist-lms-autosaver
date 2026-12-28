@@ -48,7 +48,7 @@ REBUILDABLE = {
     "school_events.json", "shuttle.json", "directory.json", "drive_status.json", "gcal_calendars.json",
     "lms_profile.json", "last_sync.json", "health.json",
 }
-USER_MADE = {"config.json", "timetable.json", "my_events.json", "file_metadata.json", "downloaded_files.json",
+USER_MADE = {"config.json", "timetable.json", "timetable_plans.json", "my_events.json", "file_metadata.json", "downloaded_files.json",
              "upload_selection.json", "ui_prefs.json", "shelves.json", "my_deadlines.json"}
 
 

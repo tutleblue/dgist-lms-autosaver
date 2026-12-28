@@ -48,7 +48,7 @@ SWEEP_GET = (
     "/api/mail/attachment", "/api/mail/big-upload?job=", "/api/mail/discard-draft", "/api/mail/draft?uid=1", "/api/mail/eml", "/api/mail/folders", "/api/mail/me", "/api/mail/pending",
     "/api/meal-events", "/api/my-events", "/api/my-info", "/api/notices", "/api/place-search?q=", "/api/samsung-notes/job", "/api/samsung-notes/status",
     "/api/school-events", "/api/selection", "/api/seminars", "/api/shelves", "/api/shuttle", "/api/status",
-    "/api/storage", "/api/task", "/api/timetable", "/api/timetable/lms-plan", "/api/tutorial", "/api/ui-prefs", "/api/update/check",
+    "/api/storage", "/api/task", "/api/timetable", "/api/timetable/lms-plan", "/api/timetable/plans", "/api/timetable/plans/courses", "/api/tutorial", "/api/ui-prefs", "/api/update/check",
     "/api/update/job", "/api/whats-new", "/api/window",
 )
 # 아래 '빠진 길' 비교는 쿼리 앞까지만 본다
@@ -70,7 +70,7 @@ SWEEP_POST = (
     "/api/refresh-deadlines", "/api/refresh-emails", "/api/restore-email", "/api/run", "/api/samsung-notes/organize",
     "/api/samsung-notes/send", "/api/save-local", "/api/selection", "/api/send-email", "/api/shelves/save", "/api/stop",
     "/api/storage/cleanup", "/api/storage/trash-browser", "/api/timetable/bulk", "/api/timetable/delete",
-    "/api/timetable/import-image", "/api/timetable/import-link", "/api/timetable/lms-apply", "/api/timetable/lms-seen", "/api/timetable/portal", "/api/timetable/save", "/api/tutorial/done",
+    "/api/timetable/import-image", "/api/timetable/import-link", "/api/timetable/lms-apply", "/api/timetable/lms-seen", "/api/timetable/plans/apply", "/api/timetable/plans/delete", "/api/timetable/plans/order", "/api/timetable/plans/recommend", "/api/timetable/plans/save", "/api/timetable/portal", "/api/timetable/save", "/api/tutorial/done",
     "/api/tutorial/view", "/api/ui-prefs", "/api/update/apply", "/api/update/open-download", "/api/verify",
     "/api/whats-new/seen",
 )
